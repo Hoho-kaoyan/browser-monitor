@@ -1,0 +1,131 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>计时统计</title>
+  <link rel="stylesheet" href="stats.css">
+</head>
+<body>
+  <div class="stats-container">
+    <div class="stats-header">
+      <h1>计时统计</h1>
+      <div class="stats-controls">
+        <div class="filter-group">
+          <label for="businessFilter">业务：</label>
+          <select id="businessFilter">
+            <option value="">全部</option>
+          </select>
+        </div>
+        <div class="filter-group">
+          <label for="timeRange">时间范围：</label>
+          <select id="timeRange">
+            <option value="">全部</option>
+            <option value="1d">最近 1 天</option>
+            <option value="1w">最近 1 周</option>
+          </select>
+        </div>
+        <div class="filter-group">
+          <button id="exportJson" class="btn">导出 JSON</button>
+          <button id="exportCsv" class="btn">导出 CSV</button>
+          <button id="importJson" class="btn btn-import">导入 JSON</button>
+          <input type="file" id="importFileInput" accept=".json" style="display: none;">
+        </div>
+      </div>
+    </div>
+
+    <!-- Dashboard 统计卡片 -->
+    <div class="dashboard-section">
+      <div class="dashboard-cards">
+        <div class="dashboard-card">
+          <div class="card-label">元素统计</div>
+          <div class="card-value-multiline">
+            <div class="card-sub-label">样本数</div>
+            <div class="card-value" id="elementCount">-</div>
+            <div class="card-sub-label">平均时长</div>
+            <div class="card-value-small" id="elementAvg">-</div>
+          </div>
+        </div>
+        <div class="dashboard-card">
+          <div class="card-label">按钮统计</div>
+          <div class="card-value-multiline">
+            <div class="card-sub-label">样本数</div>
+            <div class="card-value" id="buttonCount">-</div>
+            <div class="card-sub-label">平均时长</div>
+            <div class="card-value-small" id="buttonAvg">-</div>
+          </div>
+        </div>
+        <div class="dashboard-card">
+          <div class="card-label">今日元素统计</div>
+          <div class="card-value-multiline">
+            <div class="card-sub-label">样本数</div>
+            <div class="card-value" id="todayElementCount">-</div>
+            <div class="card-sub-label">平均时长</div>
+            <div class="card-value-small" id="todayElementAvg">-</div>
+          </div>
+        </div>
+        <div class="dashboard-card">
+          <div class="card-label">今日按钮统计</div>
+          <div class="card-value-multiline">
+            <div class="card-sub-label">样本数</div>
+            <div class="card-value" id="todayButtonCount">-</div>
+            <div class="card-sub-label">平均时长</div>
+            <div class="card-value-small" id="todayButtonAvg">-</div>
+          </div>
+        </div>
+      </div>
+    </div>
+
+    <!-- 时间趋势图 -->
+    <div class="trend-section">
+      <h2>处理时长趋势（最近 7 天）</h2>
+      <div id="trendChartContainer" class="chart-container">
+        <div class="chart-loading">加载中...</div>
+      </div>
+    </div>
+
+    <!-- 异常检测 -->
+    <div class="anomaly-section">
+      <h2>异常检测（超过平均 2 倍）</h2>
+      <div id="anomalyTableContainer" class="anomaly-container">
+        <div class="chart-loading">加载中...</div>
+      </div>
+    </div>
+
+    <!-- Phase 4: 图表区域 -->
+    <div class="stats-content">
+      <div id="samplesCount" class="samples-count"></div>
+      <table class="samples-table">
+        <thead>
+          <tr>
+            <th>时间</th>
+            <th>业务</th>
+            <th>类型</th>
+            <th>时长</th>
+            <th>表快照</th>
+          </tr>
+        </thead>
+        <tbody id="samplesBody">
+          <tr class="loading">
+            <td colspan="5">加载中...</td>
+          </tr>
+        </tbody>
+      </table>
+
+      <!-- 分页控件 -->
+      <div id="pagination" class="pagination">
+        <button id="prevPageBtn" class="page-btn" disabled>上一页</button>
+        <div id="pageNumbers" class="page-numbers"></div>
+        <button id="nextPageBtn" class="page-btn" disabled>下一页</button>
+        <select id="pageSizeSelect" class="page-size-select">
+          <option value="10">10 条/页</option>
+          <option value="20" selected>20 条/页</option>
+          <option value="50">50 条/页</option>
+          <option value="100">100 条/页</option>
+        </select>
+      </div>
+    </div>
+  </div>
+  <script src="stats.js"></script>
+</body>
+</html>

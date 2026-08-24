@@ -1,0 +1,31 @@
+{
+  "manifest_version": 2,
+  "name": "浏览器元素监控器",
+  "version": "1.0.0",
+  "description": "监控特定classname元素和按钮状态，实现精确计时功能",
+  "permissions": [
+    "activeTab",
+    "storage",
+    "tabs"
+  ],
+  "background": {
+    "scripts": ["background.js"],
+    "persistent": true
+  },
+  "content_scripts": [
+    {
+      "matches": ["<all_urls>"],
+      "js": ["content.js"],
+      "css": ["styles.css"],
+      "run_at": "document_end"
+    }
+  ],
+  "browser_action": {
+    "default_popup": "popup.html",
+    "default_title": "元素监控器"
+  },
+  "web_accessible_resources": [
+    "timer-widget.html",
+    "pageScripts/ajax-interceptor.js"
+  ]
+}

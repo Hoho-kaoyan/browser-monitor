@@ -1,0 +1,2183 @@
+// 元素监控器 - Content Script
+// 核心链路（默认启用）：监控目标元素/按钮状态 → 计时；文字检测 + 比对结果 → 灯泡提示。
+// 拦截器链路（默认搁置）：注入拦截器 → ajaxResponse → background → backendResponse → updateCompareResults。启用方式见 ENABLE_GUIDE.md
+
+// ========== 新增：结果面板模块 ==========
+class ResultPanel {
+  constructor() {
+    this.panel = null;
+    this.isVisible = false;
+    this.isMinimized = false;
+    this.ruleResults = new Map();  // ruleId -> { status, data, error, timestamp }
+    this.expandedRules = new Set();  // ruleId -> 抓取区是否展开（仅项数 > 阈值时生效）
+    this.fontSize = 14; // 默认字号（px）
+    this.minFontSize = 11;
+    this.maxFontSize = 20;
+    this.config = {
+      position: 'bottom-right',
+      width: 360,
+      height: 400,
+      autoShow: true,
+      showIcon: true,
+    };
+  }
+
+  init(config) {
+    Object.assign(this.config, config || {});
+    this.createPanel();
+    this.restoreSize();
+    this.restoreFontSize();
+    // 默认隐藏面板，位置设为左上角
+    this.panel.style.left = '20px';
+    this.panel.style.top = '20px';
+    this.panel.style.right = 'auto';
+    this.panel.style.bottom = 'auto';
+    this.hide();
+  }
+
+  createPanel() {
+    const existingPanel = document.getElementById('result-panel');
+    if (existingPanel) existingPanel.remove();
+
+    this.panel = document.createElement('div');
+    this.panel.id = 'result-panel';
+    this.panel.innerHTML = this.getPanelHtml();
+
+    // 应用配置
+    this.applyStyles();
+    document.body.appendChild(this.panel);
+
+    this.bindEvents();
+  }
+
+  applyStyles() {
+    const { width, height, position } = this.config;
+
+    // 位置设置
+    if (position === 'bottom-right') {
+      this.panel.style.right = '20px';
+      this.panel.style.bottom = '20px';
+      this.panel.style.left = 'auto';
+      this.panel.style.top = 'auto';
+    } else if (position === 'bottom-left') {
+      this.panel.style.left = '20px';
+      this.panel.style.bottom = '20px';
+      this.panel.style.right = 'auto';
+      this.panel.style.top = 'auto';
+    } else if (position === 'top-right') {
+      this.panel.style.right = '20px';
+      this.panel.style.top = '20px';
+      this.panel.style.left = 'auto';
+      this.panel.style.bottom = 'auto';
+    } else if (position === 'top-left') {
+      this.panel.style.left = '20px';
+      this.panel.style.top = '20px';
+      this.panel.style.right = 'auto';
+      this.panel.style.bottom = 'auto';
+    }
+
+    this.panel.style.width = `${width}px`;
+    this.panel.style.maxHeight = `${height}px`;
+  }
+
+  getPanelHtml() {
+    return `
+      <div class="result-panel-header" id="panel-header">
+        <span class="panel-icon">📊</span>
+        <span class="panel-title">审核提示</span>
+        <div class="header-zoom-control">
+          <span class="zoom-icon">A-</span>
+          <input type="range" id="zoom-slider" min="11" max="20" step="1" value="14" title="调整字号">
+          <span class="zoom-icon">A+</span>
+        </div>
+        <div class="panel-controls">
+          <button class="panel-btn-minimize" id="btn-minimize" title="最小化">−</button>
+          <button class="panel-btn-close" id="btn-close" title="关闭">×</button>
+        </div>
+      </div>
+      <div class="result-panel-content" id="panel-content">
+        <div class="panel-empty">暂无数据</div>
+      </div>
+      <div class="resize-handle" id="resize-handle"></div>
+      <div class="result-panel-icon" id="panel-icon" style="display: none;">📊</div>
+    `;
+  }
+
+  bindEvents() {
+    // 最小化按钮
+    document.getElementById('btn-minimize').addEventListener('click', () => this.minimize());
+    // 关闭按钮
+    document.getElementById('btn-close').addEventListener('click', () => this.hide());
+    // 面板图标点击
+    document.getElementById('panel-icon').addEventListener('click', () => this.restore());
+
+    // 字号滑块
+    const zoomSlider = document.getElementById('zoom-slider');
+    if (zoomSlider) {
+      zoomSlider.value = this.fontSize;
+      zoomSlider.addEventListener('input', (e) => {
+        this.setFontSize(parseInt(e.target.value, 10));
+      });
+    }
+
+    // 使面板可拖拽
+    this.makeDraggable();
+
+    // 使面板可调整大小
+    this.makeResizable();
+  }
+
+  /**
+   * 使面板可调整大小
+   */
+  makeResizable() {
+    const handle = document.getElementById('resize-handle');
+    const panel = this.panel;
+    let isResizing = false;
+    let startX, startY, startWidth, startHeight;
+
+    handle.addEventListener('mousedown', (e) => {
+      isResizing = true;
+      startX = e.clientX;
+      startY = e.clientY;
+      startWidth = panel.offsetWidth;
+      startHeight = panel.offsetHeight;
+      e.preventDefault();
+      e.stopPropagation();
+    });
+
+    document.addEventListener('mousemove', (e) => {
+      if (!isResizing) return;
+
+      const dx = e.clientX - startX;
+      const dy = e.clientY - startY;
+
+      // 计算新尺寸（确保最小尺寸）
+      const newWidth = Math.max(200, startWidth + dx);
+      const newHeight = Math.max(100, startHeight + dy);
+
+      panel.style.width = `${newWidth}px`;
+      panel.style.height = 'auto';  // 高度自适应内容
+    });
+
+    document.addEventListener('mouseup', () => {
+      if (isResizing) {
+        isResizing = false;
+        this.saveSize();
+      }
+    });
+  }
+
+  /**
+   * 保存面板大小
+   */
+  saveSize() {
+    const width = this.panel.offsetWidth;
+    chrome.storage.local.set({ resultPanelSize: { width } });
+  }
+
+  /**
+   * 恢复面板大小
+   */
+  restoreSize() {
+    chrome.storage.local.get(['resultPanelSize'], (result) => {
+      if (result.resultPanelSize) {
+        this.panel.style.width = `${result.resultPanelSize.width}px`;
+      }
+    });
+  }
+
+  /**
+   * 从 storage 恢复字号设置
+   */
+  restoreFontSize() {
+    chrome.storage.local.get(['resultPanelFontSize'], (result) => {
+      if (result.resultPanelFontSize) {
+        this.fontSize = Math.max(
+          this.minFontSize,
+          Math.min(this.maxFontSize, result.resultPanelFontSize)
+        );
+      }
+      this.applyFontSize();
+    });
+  }
+
+  /**
+   * 设置字号（自动限制范围）
+   */
+  setFontSize(size) {
+    this.fontSize = Math.max(
+      this.minFontSize,
+      Math.min(this.maxFontSize, size)
+    );
+    this.applyFontSize();
+    // 同步更新 slider 的值
+    const slider = document.getElementById('zoom-slider');
+    if (slider && parseInt(slider.value, 10) !== this.fontSize) {
+      slider.value = this.fontSize;
+    }
+    chrome.storage.local.set({ resultPanelFontSize: this.fontSize });
+  }
+
+  /**
+   * 应用字号到面板 DOM
+   */
+  applyFontSize() {
+    if (this.panel) {
+      this.panel.style.fontSize = `${this.fontSize}px`;
+    }
+    // 同步更新 slider 的值
+    const slider = document.getElementById('zoom-slider');
+    if (slider && parseInt(slider.value, 10) !== this.fontSize) {
+      slider.value = this.fontSize;
+    }
+  }
+
+  makeDraggable() {
+    const header = document.getElementById('panel-header');
+    let isDragging = false;
+    let initialX, initialY, xOffset = 0, yOffset = 0;
+
+    const initOffset = () => {
+      const rect = this.panel.getBoundingClientRect();
+      xOffset = rect.left;
+      yOffset = rect.top;
+    };
+
+    header.addEventListener('mousedown', (e) => {
+      if (e.target.classList.contains('panel-btn-minimize') ||
+          e.target.classList.contains('panel-btn-close') ||
+          e.target.id === 'zoom-slider' ||
+          e.target.classList.contains('zoom-icon') ||
+          e.target.closest('.header-zoom-control')) return;
+
+      initOffset();
+      initialX = e.clientX - xOffset;
+      initialY = e.clientY - yOffset;
+      isDragging = true;
+      header.style.cursor = 'grabbing';
+      e.preventDefault();
+    });
+
+    document.addEventListener('mousemove', (e) => {
+      if (!isDragging) return;
+      e.preventDefault();
+
+      const currentX = e.clientX - initialX;
+      const currentY = e.clientY - initialY;
+
+      const maxX = window.innerWidth - this.panel.offsetWidth;
+      const maxY = window.innerHeight - this.panel.offsetHeight;
+
+      xOffset = Math.max(0, Math.min(currentX, maxX));
+      yOffset = Math.max(0, Math.min(currentY, maxY));
+
+      this.panel.style.left = `${xOffset}px`;
+      this.panel.style.top = `${yOffset}px`;
+      this.panel.style.right = 'auto';
+      this.panel.style.bottom = 'auto';
+    });
+
+    document.addEventListener('mouseup', () => {
+      if (isDragging) {
+        isDragging = false;
+        header.style.cursor = 'grab';
+        this.savePosition();
+      }
+    });
+  }
+
+  savePosition() {
+    chrome.storage.local.set({
+      resultPanelPosition: {
+        left: this.panel.style.left,
+        top: this.panel.style.top,
+      }
+    });
+  }
+
+  restoreVisibility() {
+    chrome.storage.local.get(['resultPanelVisible'], (result) => {
+      if (result.resultPanelVisible !== false) {
+        this.show();
+      }
+    });
+  }
+
+  saveVisibility(isVisible) {
+    chrome.storage.local.set({ resultPanelVisible: isVisible });
+  }
+
+  minimize() {
+    this.isMinimized = true;
+    this.panel.style.display = 'none';
+    document.getElementById('panel-icon').style.display = 'block';
+    this.saveVisibility(false);
+  }
+
+  restore() {
+    this.isMinimized = false;
+    this.panel.style.display = 'flex';
+    document.getElementById('panel-icon').style.display = 'none';
+    this.saveVisibility(true);
+  }
+
+  show() {
+    this.isVisible = true;
+    if (this.isMinimized) {
+      this.restore();
+    } else {
+      this.panel.style.display = 'flex';
+    }
+    this.saveVisibility(true);
+  }
+
+  hide() {
+    this.isVisible = false;
+    this.panel.style.display = 'none';
+    this.saveVisibility(false);
+  }
+
+  /**
+   * 更新单个规则的结果
+   */
+  updateRuleResult(ruleId, result) {
+    const existing = this.ruleResults.get(ruleId) || {};
+    //console.log(result)
+    this.ruleResults.set(ruleId, {
+      ...existing,   // 保留之前的数据（如有）
+      ...result,
+      timestamp: Date.now(),
+    });
+    this.render();
+  }
+
+  /**
+   * 渲染面板内容
+   */
+  render() {
+    const content = document.getElementById('panel-content');
+    if (!content) return;
+
+    if (this.ruleResults.size === 0) {
+      content.innerHTML = '<div class="panel-empty">暂无数据</div>';
+      return;
+    }
+
+    let html = '';
+    this.ruleResults.forEach((result, ruleId) => {
+      html += this.renderRuleCard(ruleId, result);
+    });
+
+    content.innerHTML = html;
+
+    // 绑定重试按钮事件
+    content.querySelectorAll('.retry-btn').forEach(btn => {
+      btn.addEventListener('click', (e) => {
+        const ruleId = e.target.dataset.ruleId;
+        this.handleRetry(ruleId);
+      });
+    });
+
+    // 绑定抓取区折叠切换
+    content.querySelectorAll('.capture-toggle').forEach(el => {
+      el.addEventListener('click', (e) => {
+        const ruleId = e.target.dataset.ruleId;
+        if (this.expandedRules.has(ruleId)) {
+          this.expandedRules.delete(ruleId);
+        } else {
+          this.expandedRules.add(ruleId);
+        }
+        this.render();
+      });
+    });
+  }
+
+  /**
+   * 渲染单个规则卡片
+   */
+  renderRuleCard(ruleId, result) {
+    const { rule, capturedData, status, data, error, timestamp } = result;
+
+    // 状态图标和标题
+    let statusIcon, statusClass, statusText;
+    if (status === 'loading') {
+      statusIcon = '🔄';
+      statusClass = 'status-loading';
+      statusText = '检测中...';
+    } else if (status === 'success') {
+      statusIcon = '✅';
+      statusClass = 'status-success';
+      statusText = '检测成功';
+    } else if (status === 'error') {
+      statusIcon = '❌';
+      statusClass = 'status-error';
+      statusText = '检测失败';
+    }
+
+    // 时间格式化
+    const timeStr = timestamp ? new Date(timestamp).toLocaleTimeString('zh-CN') : '';
+
+    // 抓取数据区域（遍历 capturedData，中文 name 当 label，超过阈值可折叠）
+    let capturedHtml = '';
+    const capturedEntries = capturedData
+      ? Object.entries(capturedData).filter(([, v]) => v !== undefined && v !== null)
+      : [];
+    if (capturedEntries.length > 0) {
+      // 按 captureDisplayFields 过滤（如果配置了）
+      const displayFields = rule.captureDisplayFields;
+      const filteredEntries = displayFields
+        ? capturedEntries.filter(([name]) => displayFields.includes(name))
+        : capturedEntries;
+
+      if (filteredEntries.length > 0) {
+        const FOLD_THRESHOLD = 3;
+        const overThreshold = filteredEntries.length > FOLD_THRESHOLD;
+        const showAll = !overThreshold || this.expandedRules.has(ruleId);
+
+        capturedHtml = '<div class="captured-section"><div class="section-title">📥 抓取数据';
+        if (overThreshold) {
+          capturedHtml += `<span class="capture-toggle" data-rule-id="${ruleId}">${showAll ? '收起 ▲' : `展开全部 (${filteredEntries.length}) ▼`}</span>`;
+        }
+        capturedHtml += '</div>';
+
+        filteredEntries.forEach(([name, value], idx) => {
+          const hidden = !showAll && idx >= FOLD_THRESHOLD;
+          capturedHtml += `
+            <div class="captured-item${hidden ? ' captured-item-hidden' : ''}">
+              <span class="captured-label">${name}:</span>
+              <span class="captured-value">${value}</span>
+            </div>
+          `;
+        });
+        capturedHtml += '</div>';
+      }
+    }
+
+    // 内容区域（返回结果）
+    let contentHtml = '';
+    if (status === 'loading') {
+      contentHtml = '<div class="rule-loading">⏳ 正在检测，请稍候...</div>';
+    } else if (status === 'success' && data) {
+      contentHtml = `
+        <div class="result-section">
+          <div class="section-title">📤 返回结果</div>
+          ${this.renderResultFields(rule.resultFields, data)}
+        </div>
+      `;
+    } else if (status === 'error') {
+      contentHtml = `
+        <div class="rule-error">
+          <div class="error-message">❌ ${error || '未知错误'}</div>
+          <button class="retry-btn" data-rule-id="${ruleId}">重新检测</button>
+        </div>
+      `;
+    }
+
+    return `
+      <div class="rule-card ${statusClass}" data-rule-id="${ruleId}">
+        <div class="rule-header">
+          <span class="rule-status-icon">${statusIcon}</span>
+          <span class="rule-name">${rule.name}</span>
+          <span class="rule-status-text">${statusText}</span>
+        </div>
+        <div class="rule-content">
+          ${capturedHtml}
+          ${contentHtml}
+        </div>
+        ${timeStr ? `<div class="rule-footer">更新于 ${timeStr}</div>` : ''}
+      </div>
+    `;
+  }
+
+  /**
+   * 渲染结果字段
+   */
+  renderResultFields(resultFields, data) {
+    if (!resultFields || !data) return '<div class="panel-empty">无数据</div>';
+
+    let html = '<div class="result-fields">';
+
+    // 将数据拍平为单个对象（取第一行），支持数组结构
+    let flatData = data;
+    if (Array.isArray(data) && data.length > 0) {
+      flatData = data[0];
+    } else if (typeof data === 'object' && !Array.isArray(data)) {
+      // 可能是 {字段key: [{...}, {...}]} 格式
+      const firstKey = Object.keys(data)[0];
+      if (firstKey && Array.isArray(data[firstKey]) && data[firstKey].length > 0) {
+        flatData = data[firstKey][0];
+      }
+    }
+
+    resultFields.forEach(field => {
+      const value = flatData[field.key];
+      if (value === undefined || value === null) return;
+
+      html += this.renderField(field, value);
+    });
+
+    if (html === '<div class="result-fields">') {
+      html += '<div class="panel-empty">无可展示字段</div>';
+    }
+
+    html += '</div>';
+    return html;
+  }
+
+  /**
+   * 渲染单个字段
+   */
+  renderField(field, value) {
+    const { label, key, format } = field;
+
+    let valueHtml = '';
+    let valueClass = '';
+
+    switch (format) {
+      case 'badge':
+        valueHtml = this.renderBadge(value);
+        valueClass = 'field-badge';
+        break;
+      case 'number':
+        valueHtml = `⭐ ${value}`;
+        valueClass = 'field-number';
+        break;
+      case 'warning':
+        valueHtml = `⚠️ ${value}`;
+        valueClass = 'field-warning';
+        break;
+      case 'progress':
+        const percent = Math.min(100, Math.max(0, Number(value)));
+        valueHtml = `
+          <div class="progress-bar">
+            <div class="progress-fill" style="width: ${percent}%"></div>
+            <span class="progress-text">${percent}%</span>
+          </div>
+        `;
+        valueClass = 'field-progress';
+        break;
+      case 'link':
+        valueHtml = `<a href="${value}" target="_blank" class="field-link">🔗 查看详情</a>`;
+        valueClass = 'field-link';
+        break;
+      default: // text
+        valueHtml = String(value);
+        valueClass = 'field-text';
+    }
+
+    return `
+      <div class="result-field ${valueClass}">
+        <span class="field-label">${label}:</span>
+        <span class="field-value">${valueHtml}</span>
+      </div>
+    `;
+  }
+
+  /**
+   * 渲染 badge（彩色标签）
+   */
+  renderBadge(value) {
+    let colorClass = 'badge-default';
+    let icon = '';
+
+    const lowerValue = String(value).toLowerCase().trim();
+
+    // ====== 是/否特定判断 ======
+    if (lowerValue === '是' || lowerValue === 'yes' || lowerValue === 'true' || lowerValue === '1') {
+      colorClass = 'badge-success';
+      icon = '🟢';
+    } else if (lowerValue === '否' || lowerValue === 'no' || lowerValue === 'false' || lowerValue === '0') {
+      colorClass = 'badge-danger';
+      icon = '🔴';
+    }
+    // ====== 关键词判断 ======
+    else if (lowerValue.includes('通过') || lowerValue.includes('成功') || lowerValue.includes('合格') || lowerValue.includes('低')) {
+      colorClass = 'badge-success';
+      icon = '🟢';
+    } else if (lowerValue.includes('失败') || lowerValue.includes('错误') || lowerValue.includes('拒绝') || lowerValue.includes('高风险')) {
+      colorClass = 'badge-danger';
+      icon = '🔴';
+    } else if (lowerValue.includes('警告') || lowerValue.includes('注意') || lowerValue.includes('中风险')) {
+      colorClass = 'badge-warning';
+      icon = '🟡';
+    } else if (lowerValue.includes('进行') || lowerValue.includes('处理') || lowerValue.includes('中')) {
+      colorClass = 'badge-info';
+      icon = '🔵';
+    } else {
+      icon = '⚪';
+    }
+
+    return `<span class="badge ${colorClass}">${icon} ${value}</span>`;
+  }
+
+  /**
+   * 处理重试
+   */
+  handleRetry(ruleId) {
+    // 触发自定义事件，让外部处理重试逻辑
+    window.dispatchEvent(new CustomEvent('panelRetry', {
+      detail: { ruleId }
+    }));
+  }
+}
+
+// ========== 新增：条件检测模块 ==========
+class ConditionWatcher {
+  constructor(config, onConditionMet, onConditionLeft) {
+    this.config = config;
+    this.onConditionMet = onConditionMet;      // 条件满足时的回调
+    this.onConditionLeft = onConditionLeft;    // 条件从满足变为不满足时的回调
+    this.watchInterval = null;
+    this.lastMatchState = new Map();   // ruleId -> 是否上次已满足
+    this.hasLeft = new Map();         // ruleId -> 是否之前已离开过（用于区分"首次出现"和"消失后再次出现"）
+  }
+
+  /**
+   * 启动监控
+   */
+  start(interval = 500) {
+    if (this.watchInterval) {
+      clearInterval(this.watchInterval);
+    }
+
+    // 立即执行一次
+    this.checkAllRules();
+
+    // 定时轮询
+    this.watchInterval = setInterval(() => {
+      this.checkAllRules();
+    }, interval);
+  }
+
+  /**
+   * 停止监控
+   */
+  stop() {
+    if (this.watchInterval) {
+      clearInterval(this.watchInterval);
+      this.watchInterval = null;
+    }
+    this.lastMatchState.clear();
+    this.hasLeft.clear();
+  }
+
+  /**
+   * 检查所有规则
+   */
+  checkAllRules() {
+    if (!this.config || !Array.isArray(this.config)) return;
+
+    this.config.forEach(rule => {
+      this.checkRule(rule);
+    });
+  }
+
+  /**
+   * 检查单条规则
+   */
+  checkRule(rule) {
+    if (!rule || !rule.conditions || !rule.conditions.items) return;
+
+    const isMet = this.evaluateConditions(rule.conditions);
+    const wasMet = this.lastMatchState.get(rule.id) || false;
+    const hadLeft = this.hasLeft.get(rule.id) || false;
+
+    if (isMet) {
+      // 条件满足
+      if (!wasMet) {
+        // 之前不满足，现在满足（首次出现 或 消失后再次出现）
+        this.onConditionMet && this.onConditionMet(rule);
+      }
+      // 无论首次出现还是持续存在，都标记为已满足
+      this.lastMatchState.set(rule.id, true);
+      // 重置离开状态
+      this.hasLeft.set(rule.id, false);
+    } else {
+      // 条件不满足
+      if (wasMet) {
+        // 之前满足，现在不满足（元素消失）
+        this.hasLeft.set(rule.id, true);
+        // 触发离开回调
+        this.onConditionLeft && this.onConditionLeft(rule);
+      }
+      this.lastMatchState.set(rule.id, false);
+    }
+  }
+
+  /**
+   * 评估条件组（AND/OR）
+   */
+  evaluateConditions(conditions) {
+    if (!conditions || !conditions.items) return false;
+
+    const { logic = 'AND', items } = conditions;
+
+    if (logic === 'AND') {
+      return items.every(item => this.evaluateCondition(item));
+    } else { // OR
+      return items.some(item => this.evaluateCondition(item));
+    }
+  }
+
+  /**
+   * 评估单条条件
+   */
+  evaluateCondition(condition) {
+    const { type, selector, value, pattern, attr, tableSelector, fieldName } = condition;
+
+    const element = document.querySelector(selector);
+    if (!element && type !== 'tableFieldNotEmpty') return false;
+
+    switch (type) {
+      case 'textContains':
+        return element.textContent.includes(value);
+
+      case 'textNotContains':
+        return !element.textContent.includes(value);
+
+      case 'textEquals':
+        return element.textContent.trim() === value;
+
+      case 'textNotEmpty':
+        return element.textContent.trim().length > 0;
+
+      case 'textMatches':
+        try {
+          const regex = new RegExp(pattern);
+          return regex.test(element.textContent);
+        } catch (e) {
+          console.error('[ConditionWatcher] 正则表达式错误:', pattern, e);
+          return false;
+        }
+
+      case 'elementExists':
+        return true;  // 能找到元素就是存在
+
+      case 'elementVisible':
+        const style = window.getComputedStyle(element);
+        return style.display !== 'none' && style.visibility !== 'hidden' && style.opacity !== '0';
+
+      case 'attrEquals':
+        return element.getAttribute(attr) === value;
+
+      case 'attrContains':
+        const attrValue = element.getAttribute(attr) || '';
+        return attrValue.includes(value);
+
+      case 'tableFieldNotEmpty': {
+        // 检查指定表格中特定字段的值是否不为空
+        const root = document.querySelector(tableSelector);
+        if (!root) return false;
+        const rows = root.querySelectorAll('.bfe-form-item');
+        for (const row of rows) {
+          const label = row.querySelector('.bfe-form-item__label');
+          const value = row.querySelector('.bfe-form-item__content .show-tool-tip .bfe-input__inner');
+          if (label && label.textContent.replace(/[:：]/g, '').trim() === fieldName) {
+            return !!(value && value.textContent.trim());
+          }
+        }
+        return false;
+      }
+
+      default:
+        console.warn('[ConditionWatcher] 未知的条件类型:', type);
+        return false;
+    }
+  }
+}
+
+// ========== 新增：内容抓取模块 ==========
+class ContentCapture {
+  /**
+   * 按选择器配置抓取元素文本内容（用于表格外的零散补充字段）
+   */
+  static captureElements(captureSelectors) {
+    const result = {};
+
+    if (!captureSelectors || !Array.isArray(captureSelectors)) return result;
+
+    captureSelectors.forEach(({ selector, key }) => {
+      const element = document.querySelector(selector);
+      if (element) {
+        result[key] = element.textContent.trim();
+      }
+    });
+
+    return result;
+  }
+
+  /**
+   * 按 table 配置解析表格，返回 { name: desc }（中文 name 作为 key）
+   * 逻辑与 ElementMonitor.parseTable 对齐，独立成静态方法以服务多 rule 场景。
+   */
+  static captureTable(tableCfg) {
+    const result = {};
+
+    if (!tableCfg || !tableCfg.scopeSelector) return result;
+
+    const root = document.querySelector(tableCfg.scopeSelector);
+    if (!root) return result;
+
+    const rows = root.querySelectorAll(tableCfg.rowSelector);
+    rows.forEach(row => {
+      const nameEl = row.querySelector(tableCfg.nameSelector);
+      const descEl = row.querySelector(tableCfg.descSelector);
+      const name = nameEl && nameEl.textContent
+        ? nameEl.textContent.replace(/[:：]/g, '').replace(/\s+/g, ' ').trim()
+        : '';
+      const desc = descEl && descEl.textContent
+        ? descEl.textContent.replace(/\s+/g, ' ').trim()
+        : '';
+      // 重复 name 时后者覆盖前者（与 parseTable 行为一致）
+      if (name) result[name] = desc;
+    });
+
+    return result;
+  }
+
+  /**
+   * 构建请求体（支持模板变量替换，变量名支持中文）
+   */
+  static buildPayload(template, capturedData, rule) {
+    if (!template) return capturedData;
+
+    // 深拷贝模板
+    const payload = JSON.parse(JSON.stringify(template));
+
+    // 递归替换变量
+    const replaceVars = (obj) => {
+      if (typeof obj === 'string') {
+        // 替换 ${var} 格式的变量，var 支持中文（如 ${订单号}）
+        return obj.replace(/\$\{([^}]+)\}/g, (match, key) => {
+          return capturedData[key] !== undefined ? capturedData[key] : match;
+        });
+      } else if (typeof obj === 'object' && obj !== null) {
+        for (const key in obj) {
+          obj[key] = replaceVars(obj[key]);
+        }
+      }
+      return obj;
+    };
+
+    const result = replaceVars(payload);
+
+    // 如果 rule 配置了 matchKeysMap，将 capturedData 的 key 映射到目标列名
+    // 例: {transCode: "交易码", branchCode: "机构号"}
+    if (rule && rule.matchKeysMap) {
+      const mappedMatchValues = {};
+      for (const [srcKey, mapping] of Object.entries(rule.matchKeysMap)) {
+        if (capturedData[srcKey] !== undefined) {
+          let val = capturedData[srcKey];
+          const isObj = typeof mapping === 'object';
+          const targetKey = isObj ? mapping.target : mapping;
+          if (isObj && mapping.truncate) {
+            val = val.substring(0, mapping.truncate);
+          }
+          mappedMatchValues[targetKey] = val;
+        }
+      }
+      result.matchValues = mappedMatchValues;
+    }
+
+    return result;
+  }
+}
+
+// ========== ElementMonitor 类保持不变 ==========
+class ElementMonitor {
+  constructor() {
+    this.isMonitoring = false;
+    this.isWidgetVisible = false;
+    this.elementTimer = 0; // 初始为0秒，开始计时时从2秒开始
+    this.buttonTimer = 0; // 初始为0秒，开始计时时从2秒开始
+    this.elementInterval = null;
+    this.buttonInterval = null;
+    this.textCheckInterval = null;
+    this.timerWidget = null;
+    this.textIndicatorBulb = null;
+    this.lastTextCheckMatches = [];
+    this.lastCompareResultMatches = [];
+    this.lastBusinessTitle = '';
+    this.avgRefreshInterval = null;
+    this.timerFormat = 'seconds';
+    this.config = {
+      enableStats: true, // 启用统计功能：控制样本记录、平均值显示、查看历史等
+      targetSelector: '#parent-id #child-id', // 在这里配置目标元素选择器
+      // 业务信息表结构（Phase 1 业务 key 定位 + Phase 2 表格快照抓取共用）
+      infoTable: {
+        selector: '.prompt-table-common', // 表根，在 targetSelector 子树内查找
+        rowSelector: '.content',          // 每行一个 name-desc 对
+        nameSelector: '.name',
+        descSelector: '.desc',
+      },
+      businessKeyName: '交易码', // 表中 name 等于此值的行，取其 desc 作为业务分组 key
+      // 按钮定位配置：优先在稳定容器内按按钮文本定位，找不到时再使用 fallbackSelector / buttonSelector 兜底。
+      buttonTarget: {
+        scopeSelector: '#parent-id #child-id',
+        texts: ['提交'],
+        matchMode: 'contains', // contains / exact / regex
+        fallbackSelector: '#submit-button',
+        candidateSelector: 'button, [role="button"], input[type="button"], input[type="submit"], a'
+      },
+      buttonSelector: '#submit-button', // 兼容旧配置：buttonTarget 未命中时使用
+      warningTime: 5, // 警告时间（秒）
+      dangerTime: 10, // 危险时间（秒）
+      monitorInterval: 100, // 监控间隔（毫秒），10ms 过于激进会拖慢宿主页面，100ms 人眼无感知
+      // 文字检测：selector 为元素选择器，texts 为要匹配的文本数组（任一匹配即写入 lastTextCheckMatches，灯泡由 refreshBulbState 统一显示）
+      textCheckConfig: [
+        { selector: '.opr-toplist1-table_544Ty', texts: ['春天'] },
+      ],
+      blinkFrequency: 1000, // 闪烁频率（毫秒），默认1秒，可调整闪烁速度
+      bulbSize: 1.5, // 灯泡大小倍数，默认1.0（可以调整，如0.8表示80%大小，1.5表示150%大小）
+
+      // ========== 结果面板监控规则配置 ==========
+      // 监控规则配置（触发条件 + 抓取 + 后端调用 + 结果展示）
+      watchRules: [
+        // 示例规则 - 单位定期存款核验（对接 approval-helper rules_18）
+        {
+          id: 'deposit-check',
+          name: '单位定期存款提示',
+          // 触发条件
+          conditions: {
+            logic: 'AND',
+            items: [
+              {
+                type: 'textContains',
+                selector: '#deposit-panel .title',
+                value: '存款',
+              },
+              {
+                type: 'textNotEmpty',
+                selector: '#deposit-panel .info-value',
+              },
+            ],
+          },
+          // 抓取页面表格（name→value），无需逐字段配置 selector/label
+          table: {
+            scopeSelector: '#deposit-panel',
+            rowSelector: '.info-row',
+            nameSelector: '.info-label',
+            descSelector: '.info-value',
+          },
+          // 可选：captureSelectors 抓表格外的零散字段
+          captureSelectors: [],
+          // 可选：抓取后只展示这些字段（不配置则显示全部抓取字段）
+          captureDisplayFields: [
+            '产品大类',
+            '产品子类',
+          ],
+          // 抓取值到 Excel 列名的映射（capturedData 中文 name → matchValues 中文 key）
+          // value 支持两种写法：
+          //   1. 字符串（向后兼容）：直接作为 matchValues 的目标 key
+          //        '产品大类': '产品大类'
+          //   2. 对象：target 指定目标 key，truncate 表示发送前截断前 N 个字符
+          //        '产品大类': { target: '产品大类', truncate: 4 }
+          // truncate 用途：capturedData 抓到的字段常带冗余后缀（如"0101 个人定期存款"），
+          //   而后端 approval-helper 的 /api/panel/query 接口使用 LIKE 匹配（见
+          //   backend/app_code/lookup_service.py 的 use_like=True 路径），需要截取
+          //   前缀编码才能命中 rules_18 sheet（"18单位定期存款整合表"）的 4 位产品码。
+          matchKeysMap: {
+            '产品大类': { target: '产品类型', truncate: 4 },
+            '产品子类': { target: '产品子类', truncate: 4 },
+          },
+          // 调用 approval-helper 接口
+          endpoint: {
+            url: 'http://localhost:5002/api/panel/query',
+            method: 'POST',
+            timeout: 8000,
+            // 传给后端的字段配置
+            payloadTemplate: {
+              fields: [
+                {
+                  key: '存款产品信息',
+                  tableName: 'rules_18',
+                  autoColumns: true,
+                }
+              ]
+            },
+          },
+          // 展示后端返回的哪些字段
+          resultFields: [
+            { key: '核心系统产品名称', label: '核心系统产品名称', format: 'text' },
+            { key: '产品基准利率（%）', label: '产品基准利率（%）', format: 'text' },
+            { key: '利率类型', label: '利率类型', format: 'text' },
+            { key: '一级分行审批上限', label: '一级分行审批上限', format: 'text' },
+            { key: '对应审批表述（BP）', label: '对应审批表述（BP）', format: 'text' },
+            { key: '是否可议价', label: '是否可议价', format: 'badge' },
+          ],
+        },
+        // // ========== 测试规则 1 - 订单面板（新格式：table 自动解析）==========
+        // {
+        //   id: 'rule-1',
+        //   name: '订单面板',
+        //   conditions: {
+        //     logic: 'AND',
+        //     items: [
+        //       {
+        //         type: 'textContains',
+        //         selector: '#order-panel .title',
+        //         value: '订单',
+        //       },
+        //       {
+        //         type: 'textNotEmpty',
+        //         selector: '#order-panel .order-id',
+        //       },
+        //     ],
+        //   },
+        //   // 满足条件后，自动解析面板表格（name→value），无需逐字段配置 selector/label
+        //   table: {
+        //     scopeSelector: '#order-panel',
+        //     rowSelector: '.info-row',
+        //     nameSelector: '.info-label',
+        //     descSelector: '.info-value',
+        //   },
+        //   // 可选：captureSelectors 抓表格外的零散字段；payloadTemplate 把中文 name 映射成英文 key 发后端
+        //   // 调用后端接口配置
+        //   endpoint: {
+        //     url: 'http://localhost:5001/api/analyze',
+        //     method: 'POST',
+        //     timeout: 8000,
+        //   },
+        //   // 展示后端返回的哪些字段
+        //   resultFields: [
+        //     { key: 'checkResult', label: '核验结果', format: 'badge' },
+        //     { key: 'riskLevel', label: '风险等级', format: 'badge' },
+        //     { key: 'suggestion', label: '建议', format: 'text' },
+        //     { key: 'score', label: '评分', format: 'number' },
+        //   ],
+        // },
+        // // 示例规则 2 - 用户面板
+        // {
+        //   id: 'rule-2',
+        //   name: '用户面板',
+        //   conditions: {
+        //     logic: 'AND',
+        //     items: [
+        //       {
+        //         type: 'textContains',
+        //         selector: '#user-panel .title',
+        //         value: '用户',
+        //       },
+        //       {
+        //         type: 'textNotEmpty',
+        //         selector: '#user-panel .user-id',
+        //       },
+        //     ],
+        //   },
+        //   table: {
+        //     scopeSelector: '#user-panel',
+        //     rowSelector: '.info-row',
+        //     nameSelector: '.info-label',
+        //     descSelector: '.info-value',
+        //   },
+        //   endpoint: {
+        //     url: 'http://localhost:5001/api/analyze',
+        //     method: 'POST',
+        //     timeout: 8000,
+        //   },
+        //   resultFields: [
+        //     { key: 'checkResult', label: '核验结果', format: 'badge' },
+        //     { key: 'riskLevel', label: '风险等级', format: 'badge' },
+        //     { key: 'suggestion', label: '建议', format: 'text' },
+        //     { key: 'score', label: '评分', format: 'number' },
+        //   ],
+        // },
+        // // 示例规则 3 - 空值测试
+        // {
+        //   id: 'rule-3',
+        //   name: '空值测试',
+        //   conditions: {
+        //     logic: 'AND',
+        //     items: [
+        //       {
+        //         type: 'textContains',
+        //         selector: '#empty-panel .title',
+        //         value: '测试',
+        //       },
+        //       {
+        //         type: 'textNotEmpty',
+        //         selector: '#empty-panel .empty-field',
+        //       },
+        //     ],
+        //   },
+        //   table: {
+        //     scopeSelector: '#empty-panel',
+        //     rowSelector: '.info-row',
+        //     nameSelector: '.info-label',
+        //     descSelector: '.info-value',
+        //   },
+        //   endpoint: {
+        //     url: 'http://localhost:5001/api/analyze',
+        //     method: 'POST',
+        //     timeout: 8000,
+        //   },
+        //   resultFields: [
+        //     { key: 'checkResult', label: '测试结果', format: 'badge' },
+        //     { key: 'message', label: '消息', format: 'text' }
+        //   ],
+        // },
+        // 规则 4 - 利率提示 条件：核准点触发“修改议价利率”
+        {
+          id: 'rule-4',
+          name: '单位定期存款提示',
+          // 根据你真实页面的结构调整 conditions
+          conditions: {
+            logic: 'AND',
+            items: [
+              {
+                type: 'elementExists',
+                selector: '.approvalTable',  // 核准点提示div存在
+              },
+              {
+                type: 'textContains',
+                selector: '.approvalTable span', //找approval
+                value: '修改议价利率'  // 包含“修改议价利率字样”
+              },
+            ],
+          },
+          // 真实页面的表格结构（所有tab）
+          table: {
+            scopeSelector: '.box_review_form',
+            rowSelector: '.bfe-form-item',
+            nameSelector: '.bfe-form-item__label',
+            descSelector: '.bfe-form-item__content .show-tool-tip .bfe-input__inner',
+          },
+          // 可选：captureSelectors 抓表格外的零散字段
+          captureSelectors: [],
+          // 可选： 抓取后只显示这几个字段
+          captureDisplayFields:['产品类型','产品子类','存期','基期','议价利率类型','利率数值','定期续存类型'],
+          // 抓取值到 Excel 列名的映射（capturedData 中文 name → matchValues 中文 key）
+          matchKeysMap: {
+            '产品类型': { target: '产品大类', truncate: 4 },
+            '产品子类': { target: '产品子类', truncate: 4 },
+          },
+          endpoint: {
+            url: 'http://localhost:5002/api/panel/query',
+            method: 'POST',
+            timeout: 8000,
+            // 传给后端的字段配置
+            payloadTemplate: {
+              fields: [
+                {
+                  key: '存款产品信息',
+                  tableName: 'rules_18',
+                  autoColumns: true,
+                  matchKeys: ['产品大类', '产品子类']
+                }
+              ]
+            },
+          },
+          // 展示后端返回的哪些字段
+          resultFields: [
+            { key: '核心系统产品名称', label: '核心系统产品名称', format: 'text' },
+            { key: '产品基准利率（%）', label: '产品基准利率（%）', format: 'text' },
+            { key: '利率类型', label: '利率类型', format: 'text' },
+            { key: '一级分行审批上限', label: '一级分行审批上限', format: 'text' },
+            { key: '对应审批表述（BP）', label: '对应审批表述（BP）', format: 'text' },
+            { key: '是否可议价', label: '是否可议价', format: 'badge' },
+          ],
+
+        },        
+        
+        
+        // 规则 5 - 利率提示 条件：核准点不触发“修改议价利率”、产品类型、产品子类不为空
+        {
+          id: 'rule-5',
+          name: '单位定期存款提示',
+          // 根据你真实页面的结构调整 conditions
+          conditions: {
+            logic: 'AND',
+            items: [
+              // 没有"修改议价利率"字样
+              {
+                type: 'textNotContains',
+                selector: '.approvalTable span',
+                value: '修改议价利率',
+              },
+              // 产品类型字段不为空
+              {
+                type: 'tableFieldNotEmpty',
+                tableSelector: '.box_review_form', //指定在哪个表格找字段
+                fieldName: '产品类型',
+              },
+              // 产品子类字段不为空
+              {
+                type: 'tableFieldNotEmpty',
+                tableSelector: '.box_review_form',
+                fieldName: '产品子类',
+              },
+            ],
+          },
+          // 真实页面的表格结构（所有tab）
+          table: {
+            scopeSelector: '.box_review_form',
+            rowSelector: '.bfe-form-item',
+            nameSelector: '.bfe-form-item__label',
+            descSelector: '.bfe-form-item__content .show-tool-tip .bfe-input__inner',
+          },
+          // 可选：captureSelectors 抓表格外的零散字段
+          captureSelectors: [],
+          // 可选： 抓取后只显示这几个字段
+          captureDisplayFields:['产品类型','产品子类','存期','基期','议价利率类型','利率数值','定期续存类型'],
+          // 抓取值到 Excel 列名的映射（capturedData 中文 name → matchValues 中文 key）
+          matchKeysMap: {
+            '产品类型': { target: '产品大类', truncate: 4 },
+            '产品子类': { target: '产品子类', truncate: 4 },
+          },
+          endpoint: {
+            url: 'http://localhost:5002/api/panel/query',
+            method: 'POST',
+            timeout: 8000,
+            // 传给后端的字段配置
+            payloadTemplate: {
+              fields: [
+                {
+                  key: '存款产品信息',
+                  tableName: 'rules_18',
+                  autoColumns: true,
+                  matchKeys: ['产品大类', '产品子类']
+                }
+              ]
+            },
+          },
+          // 展示后端返回的哪些字段
+          resultFields: [
+            { key: '核心系统产品名称', label: '核心系统产品名称', format: 'text' },
+            { key: '产品基准利率（%）', label: '产品基准利率（%）', format: 'text' },
+            { key: '利率类型', label: '利率类型', format: 'text' },
+            { key: '一级分行审批上限', label: '一级分行审批上限', format: 'text' },
+            { key: '对应审批表述（BP）', label: '对应审批表述（BP）', format: 'text' },
+            { key: '是否可议价', label: '是否可议价', format: 'badge' },
+          ],
+        },
+      ],
+
+      // 结果面板配置
+      resultPanel: {
+        position: 'bottom-right',
+        width: 360,
+        autoShow: true,
+      },
+    };
+
+    // 拦截器已搁置：保留文件与方法实现，仅不在构造函数启用。启用方式见 ENABLE_GUIDE.md
+    // this.injectAjaxInterceptor();
+    
+    this.init();
+  }
+
+  // 获取当前页面的URL（用于存储显示状态）
+  getCurrentUrl() {
+    return window.location.origin + window.location.pathname;
+  }
+
+  // 检查当前URL是否应该显示浮窗
+  async checkUrlVisibility() {
+    const url = this.getCurrentUrl();
+    return new Promise((resolve) => {
+      chrome.storage.local.get(['widgetVisibleUrls'], (result) => {
+        const visibleUrls = result.widgetVisibleUrls || {};
+        resolve(visibleUrls[url] === true);
+      });
+    });
+  }
+
+  // 保存当前URL的显示状态
+  async saveUrlVisibility(isVisible) {
+    const url = this.getCurrentUrl();
+    return new Promise((resolve) => {
+      chrome.storage.local.get(['widgetVisibleUrls'], (result) => {
+        const visibleUrls = result.widgetVisibleUrls || {};
+        if (isVisible) {
+          visibleUrls[url] = true;
+        } else {
+          delete visibleUrls[url];
+        }
+        chrome.storage.local.set({ widgetVisibleUrls: visibleUrls }, () => {
+          resolve();
+        });
+      });
+    });
+  }
+
+  async init() {
+    // 存储统计开关状态到 chrome.storage，供 popup 和 stats 使用
+    chrome.storage.local.set({ enableStats: this.config.enableStats });
+
+    await this.loadTimerFormat();
+    this.createTimerWidget();
+    this.createTextIndicatorBulb();
+    const shouldShow = await this.checkUrlVisibility();
+    if (shouldShow) {
+      this.showWidget();
+    }
+    this.startMonitoring();
+
+    // ========== 新增：初始化结果面板和条件监控 ==========
+    this.initResultPanel();
+    this.initConditionWatcher();
+
+    chrome.runtime.onMessage.addListener((request, sender, sendResponse) => {
+      console.log("requesttype",request.type)
+      console.log("到达content")
+      if (request.action === 'toggleWidget') {
+        this.toggleWidget();
+        sendResponse({success: true, isVisible: this.isWidgetVisible});
+      } else if (request.action === 'stopMonitoring') {
+        this.stopMonitoring();
+        sendResponse({success: true});
+      } else if (request.action === 'getStatus') {
+        sendResponse({
+          isMonitoring: this.isMonitoring,
+          isWidgetVisible: this.isWidgetVisible,
+          elementTimer: this.elementTimer,
+          buttonTimer: this.buttonTimer
+        });
+      } else if (request.action === 'updateTimerFormat') {
+        this.timerFormat = request.format || 'seconds';
+        this.updateDisplay();
+        sendResponse({success: true});
+      } else if (request.type === 'backendResponse') {
+        const compareResults = request.responseData?.compareResults || [];
+        this.updateCompareResults(compareResults);
+        return true;
+      } else if (request.type === 'watchEndpointResponse') {
+        // 新增：处理后端接口返回
+        console.log("处理后端接口返回")
+        this.handleWatchEndpointResponse(request);
+        return true;
+      }
+    });
+
+    // 监听面板重试事件
+    window.addEventListener('panelRetry', (e) => {
+      this.handlePanelRetry(e.detail.ruleId);
+    });
+
+    // 拦截器事件监听已随拦截器一并搁置，启用方式见 ENABLE_GUIDE.md
+    // this.setupAjaxEventListeners();
+  }
+
+  // ========== 新增：初始化结果面板 ==========
+  initResultPanel() {
+    if (!this.config.watchRules || this.config.watchRules.length === 0) {
+      return;
+    }
+
+    this.resultPanel = new ResultPanel();
+    this.resultPanel.init(this.config.resultPanel);
+    // 默认隐藏面板，只在条件满足时显示
+    this.resultPanel.hide();
+  }
+
+  // ========== 新增：初始化条件监控 ==========
+  initConditionWatcher() {
+    if (!this.config.watchRules || this.config.watchRules.length === 0) {
+      return;
+    }
+
+    this.conditionWatcher = new ConditionWatcher(
+      this.config.watchRules,
+      (rule) => this.onConditionMet(rule),      // 条件满足时的回调
+      (rule) => this.onConditionLeft(rule)      // 条件从满足变为不满足时的回调
+    );
+    this.conditionWatcher.start(500);  // 500ms 轮询间隔
+  }
+
+  // ========== 新增：条件满足时的处理 ==========
+  onConditionMet(rule) {
+    console.log('[ElementMonitor] 条件满足，触发规则:', rule.id, rule.name);
+
+    // 1. 抓取页面内容：表格解析为主 + captureSelectors 补充表格外字段
+    const capturedData = {
+      ...ContentCapture.captureTable(rule.table),
+      ...ContentCapture.captureElements(rule.captureSelectors),
+    };
+
+    // 2. 构建请求体（直接使用 payloadTemplate 构建，不包裹元数据）
+    // 支持两种 payloadTemplate 位置：rule.payloadTemplate（新）或 rule.endpoint.payloadTemplate（旧兼容）
+    const payloadTemplate = rule.payloadTemplate || rule.endpoint?.payloadTemplate;
+    const payload = payloadTemplate
+      ? ContentCapture.buildPayload(payloadTemplate, capturedData, rule)
+      : {
+          ruleId: rule.id,
+          ruleName: rule.name,
+          capturedAt: Date.now(),
+          data: capturedData,
+        };
+
+    // 3. 显示面板（条件满足时自动显示）
+    this.resultPanel.show();
+
+    // 4. 显示 loading 状态，并传入抓取的数据和规则信息
+    this.resultPanel.updateRuleResult(rule.id, {
+      rule: rule,
+      capturedData: capturedData,  // 传入抓取的数据
+      status: 'loading',
+      data: null,
+      error: null,
+    });
+    
+    // 5. 发送请求到 background
+    chrome.runtime.sendMessage({
+      type: 'callWatchEndpoint',
+      endpoint: rule.endpoint,
+      payload: payload,
+      ruleId: rule.id,
+    });
+  }
+
+  // ========== 新增：条件从满足变为不满足时的处理 ==========
+  onConditionLeft(rule) {
+    console.log('[ElementMonitor] 条件不再满足，清理数据并隐藏面板:', rule.id, rule.name);
+
+    //清理ruleResult中已离开的规则数据，避免残留显示
+    this.resultPanel.ruleResults.delete(rule.id)
+    //如果没有别的其他活跃规则，隐藏面板
+    if(this.resultPanel.ruleResults.size === 0) {
+      // 隐藏面板
+      this.resultPanel.hide();
+    }else{
+      //重新渲染，移除已离开规则的卡片
+      this.resultPanel.render();
+    }
+
+
+  }
+
+  // ========== 新增：处理后端接口返回 ==========
+  handleWatchEndpointResponse(request) {
+    console.log("收到后端响应")
+    const { ruleId, success, data, error } = request;
+
+    // 找到对应的规则
+    const rule = this.config.watchRules.find(r => r.id === ruleId);
+    if (!rule) {
+      console.error('[ElementMonitor] 未找到规则:', ruleId);
+      return;
+    }
+
+    if (success && data) {
+      this.resultPanel.updateRuleResult(ruleId, {
+        rule: rule,
+        status: 'success',
+        data: data,
+        error: null,
+      });
+    } else {
+      this.resultPanel.updateRuleResult(ruleId, {
+        rule: rule,
+        status: 'error',
+        data: null,
+        error: error || '未知错误',
+      });
+    }
+  }
+
+  // ========== 新增：处理面板重试 ==========
+  handlePanelRetry(ruleId) {
+    const rule = this.config.watchRules.find(r => r.id === ruleId);
+    if (!rule) {
+      console.error('[ElementMonitor] 重试时未找到规则:', ruleId);
+      return;
+    }
+
+    // 重新触发条件检测流程
+    this.onConditionMet(rule);
+  }
+  
+  /** 关键环节：注入拦截器到页面上下文，拦截器通过 CustomEvent('ajaxResponse') 把匹配到的响应交给本脚本。 */
+  injectAjaxInterceptor() {
+    if (document.getElementById('ajax-interceptor-script')) {
+      return;
+    }
+    const script = document.createElement('script');
+    script.setAttribute('type', 'text/javascript');
+    script.setAttribute('src', chrome.runtime.getURL('pageScripts/ajax-interceptor.js'));
+    script.id = 'ajax-interceptor-script';
+    document.documentElement.appendChild(script);
+    script.addEventListener('error', (error) => {
+      console.error('[Content] Ajax拦截器脚本加载失败:', error);
+    });
+  }
+  
+  /** 关键环节：监听页面拦截器发出的 ajaxResponse，将匹配规则的响应转发到 background → 后端。 */
+  setupAjaxEventListeners() {
+    window.addEventListener('ajaxResponse', (event) => {
+      const responseData = event.detail;
+      chrome.runtime.sendMessage({ type: 'forwardResponse', responseData }, (response) => {
+        if (chrome.runtime.lastError) {
+          console.error('[Content] 转发响应到 background 失败:', chrome.runtime.lastError);
+        } else {
+          const compareResults = response?.success && response?.data
+            ? (response.data.compareResults || [])
+            : [];
+          this.updateCompareResults(compareResults);
+          this.refreshBulbState();
+        }
+      });
+    });
+  }
+
+  async loadTimerFormat() {
+    return new Promise((resolve) => {
+      chrome.storage.local.get(['timerFormat'], (result) => {
+        this.timerFormat = result.timerFormat || 'seconds';
+        resolve();
+      });
+    });
+  }
+
+  formatTime(milliseconds) {
+    const seconds = Math.floor(milliseconds / 1000);
+    if (this.timerFormat === 'mmss') {
+      const minutes = Math.floor(seconds / 60);
+      const remainingSeconds = seconds % 60;
+      return `${minutes}:${remainingSeconds.toString().padStart(2, '0')}`;
+    }
+    return `${seconds}`;
+  }
+
+
+  createTimerWidget() {
+    const existingWidget = document.getElementById('element-monitor-widget');
+    if (existingWidget) existingWidget.remove();
+
+    // 创建计时器弹窗
+    this.timerWidget = document.createElement('div');
+    this.timerWidget.id = 'element-monitor-widget';
+    this.timerWidget.innerHTML = `
+      <div class="monitor-header">
+        <span class="monitor-title">元素监控器</span>
+        <button class="close-btn" id="close-monitor">×</button>
+      </div>
+      <div class="monitor-content">
+        <div class="timer-section">
+          <div class="timer-label">元素计时:</div>
+          <div class="timer-display" id="element-timer">0</div>
+        </div>
+        <div class="timer-section">
+          <div class="timer-label">按钮计时:</div>
+          <div class="timer-display" id="button-timer">0</div>
+        </div>
+      </div>
+    `;
+
+    this.timerWidget.style.position = 'fixed';
+    chrome.storage.local.get(['widgetPosition'], (result) => {
+      if (result.widgetPosition) {
+        this.timerWidget.style.top = `${result.widgetPosition.top}px`;
+        this.timerWidget.style.left = `${result.widgetPosition.left}px`;
+      } else {
+        this.timerWidget.style.top = '20px';
+        this.timerWidget.style.left = '20px';
+      }
+    });
+    this.timerWidget.style.display = 'none';
+    this.isWidgetVisible = false;
+
+    document.body.appendChild(this.timerWidget);
+    document.getElementById('close-monitor').addEventListener('click', () => this.hideWidget());
+    this.makeDraggable();
+  }
+
+  createTextIndicatorBulb() {
+    const existingBulb = document.getElementById('text-indicator-bulb');
+    if (existingBulb) existingBulb.remove();
+
+    // 创建灯泡组件
+    this.textIndicatorBulb = document.createElement('div');
+    this.textIndicatorBulb.id = 'text-indicator-bulb';
+    this.textIndicatorBulb.className = 'text-indicator-bulb';
+    this.textIndicatorBulb.innerHTML = `
+      <div class="bulb-container">
+        <div class="bulb-base"></div>
+        <div class="bulb-glass">
+          <div class="bulb-filament"></div>
+        </div>
+        <div class="bulb-screw"></div>
+      </div>
+    `;
+    
+    // 设置闪烁频率和大小CSS变量
+    document.documentElement.style.setProperty('--blink-frequency', `${this.config.blinkFrequency}ms`);
+    document.documentElement.style.setProperty('--bulb-size', this.config.bulbSize);
+    
+    // 初始状态隐藏
+    this.textIndicatorBulb.style.display = 'none';
+    this.textIndicatorBulb.style.position = 'fixed';
+    this.textIndicatorBulb.style.zIndex = '10001';
+    
+    document.body.appendChild(this.textIndicatorBulb);
+
+    // 从存储恢复位置
+    chrome.storage.local.get(['bulbPosition'], (result) => {
+      if (result.bulbPosition) {
+        this.textIndicatorBulb.style.top = `${result.bulbPosition.top}px`;
+        this.textIndicatorBulb.style.left = `${result.bulbPosition.left}px`;
+        this.textIndicatorBulb.style.right = 'auto';
+      } else {
+        // 默认位置：右上角
+        this.textIndicatorBulb.style.top = '20px';
+        this.textIndicatorBulb.style.right = '20px';
+        this.textIndicatorBulb.style.left = 'auto';
+      }
+    });
+    
+    // 使灯泡可拖拽
+    this.makeBulbDraggable();
+  }
+
+  makeBulbDraggable() {
+    let isDragging = false;
+    let initialX;
+    let initialY;
+    let xOffset = 0;
+    let yOffset = 0;
+
+    const self = this;
+    const bulb = this.textIndicatorBulb;
+
+    const initOffset = () => {
+      const rect = bulb.getBoundingClientRect();
+      xOffset = rect.left;
+      yOffset = rect.top;
+    };
+    initOffset();
+
+    function dragStart(e) {
+      initOffset();
+      initialX = e.clientX - xOffset;
+      initialY = e.clientY - yOffset;
+
+      if (e.target.closest('#text-indicator-bulb')) {
+        isDragging = true;
+        bulb.style.cursor = 'grabbing';
+        e.preventDefault();
+      }
+    }
+
+    function drag(e) {
+      if (isDragging) {
+        e.preventDefault();
+        const currentX = e.clientX - initialX;
+        const currentY = e.clientY - initialY;
+
+        // 边界检测
+        const bulbRect = bulb.getBoundingClientRect();
+        const maxX = window.innerWidth - bulbRect.width;
+        const maxY = window.innerHeight - bulbRect.height;
+        
+        const boundedX = Math.max(0, Math.min(currentX, maxX));
+        const boundedY = Math.max(0, Math.min(currentY, maxY));
+
+        xOffset = boundedX;
+        yOffset = boundedY;
+
+        // 使用left和top来定位（清除right属性）
+        bulb.style.left = `${boundedX}px`;
+        bulb.style.top = `${boundedY}px`;
+        bulb.style.right = 'auto';
+      }
+    }
+
+    function dragEnd(e) {
+      if (isDragging) {
+        isDragging = false;
+        bulb.style.cursor = 'grab';
+        
+        // 保存当前位置
+        chrome.storage.local.set({
+          bulbPosition: {
+            top: yOffset,
+            left: xOffset
+          }
+        });
+      }
+    }
+
+    bulb.addEventListener('mousedown', dragStart);
+    document.addEventListener('mousemove', drag);
+    document.addEventListener('mouseup', dragEnd);
+
+    // 设置鼠标样式
+    bulb.style.cursor = 'grab';
+  }
+
+  makeDraggable() {
+    const header = this.timerWidget.querySelector('.monitor-header');
+    let isDragging = false;
+    let initialX;
+    let initialY;
+    let xOffset = 0;
+    let yOffset = 0;
+
+    const self = this;
+
+    // 初始化偏移量：从当前widget位置或存储的位置获取
+    const initOffset = () => {
+      const rect = self.timerWidget.getBoundingClientRect();
+      xOffset = rect.left;
+      yOffset = rect.top;
+    };
+
+    // 初始化偏移量
+    initOffset();
+
+    function dragStart(e) {
+      // 避免拖拽关闭按钮
+      if (e.target.classList.contains('close-btn')) {
+        return;
+      }
+      
+      // 重新获取当前偏移量，确保从正确位置开始拖拽
+      initOffset();
+      initialX = e.clientX - xOffset;
+      initialY = e.clientY - yOffset;
+
+      if (e.target === header || header.contains(e.target)) {
+        isDragging = true;
+        header.style.cursor = 'grabbing';
+        e.preventDefault();
+      }
+    }
+
+    function drag(e) {
+      if (isDragging) {
+        e.preventDefault();
+        const currentX = e.clientX - initialX;
+        const currentY = e.clientY - initialY;
+
+        // 边界检测，防止拖拽到屏幕外
+        const widgetRect = self.timerWidget.getBoundingClientRect();
+        const maxX = window.innerWidth - widgetRect.width;
+        const maxY = window.innerHeight - widgetRect.height;
+        
+        const boundedX = Math.max(0, Math.min(currentX, maxX));
+        const boundedY = Math.max(0, Math.min(currentY, maxY));
+
+        xOffset = boundedX;
+        yOffset = boundedY;
+
+        // 使用left和top来定位
+        self.timerWidget.style.left = `${boundedX}px`;
+        self.timerWidget.style.top = `${boundedY}px`;
+      }
+    }
+
+    function dragEnd(e) {
+      if (isDragging) {
+        isDragging = false;
+        header.style.cursor = 'grab';
+        
+        // 保存当前位置
+        chrome.storage.local.set({
+          widgetPosition: {
+            top: yOffset,
+            left: xOffset
+          }
+        });
+      }
+    }
+
+    header.addEventListener('mousedown', dragStart);
+    document.addEventListener('mousemove', drag);
+    document.addEventListener('mouseup', dragEnd);
+
+    // 设置鼠标样式
+    header.style.cursor = 'grab';
+  }
+
+  startMonitoring() {
+    this.isMonitoring = true;
+    this.startElementMonitoring();
+    this.startButtonMonitoring();
+    this.startTextCheckMonitoring();
+    this.startAvgRefresh();
+    this.refreshBulbState();
+  }
+
+  async toggleWidget() {
+    if (this.isWidgetVisible) {
+      await this.hideWidget();
+    } else {
+      await this.showWidget();
+    }
+  }
+
+  async showWidget() {
+    this.timerWidget.style.display = 'block';
+    this.isWidgetVisible = true;
+    // 保存当前URL的显示状态
+    await this.saveUrlVisibility(true);
+  }
+
+  async hideWidget() {
+    this.timerWidget.style.display = 'none';
+    this.isWidgetVisible = false;
+    // 清除当前URL的显示状态
+    await this.saveUrlVisibility(false);
+  }
+
+  stopMonitoring() {
+    // 归零前先把在途计时记为样本（用户主动中止也保留部分时长）
+    if (this.elementTimer > 0) this.recordSample('element', this.elementTimer);
+    if (this.buttonTimer > 0) this.recordSample('button', this.buttonTimer);
+    this.isMonitoring = false;
+    if (this.elementInterval) { clearInterval(this.elementInterval); this.elementInterval = null; }
+    if (this.buttonInterval) { clearInterval(this.buttonInterval); this.buttonInterval = null; }
+    if (this.textCheckInterval) { clearInterval(this.textCheckInterval); this.textCheckInterval = null; }
+    if (this.avgRefreshInterval) { clearInterval(this.avgRefreshInterval); this.avgRefreshInterval = null; }
+    this.elementTimer = 0;
+    this.buttonTimer = 0;
+    this.lastTextCheckMatches = [];
+    this.lastCompareResultMatches = [];
+    this.refreshBulbState();
+    this.updateDisplay();
+  }
+
+  startTextCheckMonitoring() {
+    if (!this.config.textCheckConfig || this.config.textCheckConfig.length === 0) {
+      return; // 如果没有配置，不启动监控
+    }
+
+    this.textCheckInterval = setInterval(() => {
+      this.checkAllTextElements();
+    }, this.config.monitorInterval);
+    
+    // 立即执行一次检查
+    this.checkAllTextElements();
+  }
+
+  checkAllTextElements() {
+    if (!this.config.textCheckConfig || this.config.textCheckConfig.length === 0) {
+      this.lastTextCheckMatches = [];
+      return;
+    }
+
+    // 收集所有匹配的文本
+    const allMatchedTexts = [];
+
+    this.config.textCheckConfig.forEach((config) => {
+      const elements = document.querySelectorAll(config.selector);
+      
+      if (elements.length === 0) {
+        return; // 元素不存在，跳过
+      }
+
+      // 检查第一个匹配的元素（如果选择器匹配多个，取第一个）
+      const element = elements[0];
+
+      // 检查元素是否包含配置的任一文本
+      if (config.texts && Array.isArray(config.texts)) {
+        config.texts.forEach(text => {
+          if (element.textContent && element.textContent.includes(text)) {
+            // 避免重复添加相同的文本
+            if (!allMatchedTexts.includes(text)) {
+              allMatchedTexts.push(text);
+            }
+          }
+        });
+      }
+    });
+
+    this.lastTextCheckMatches = allMatchedTexts;
+  }
+
+  /**
+   * 统一刷新灯泡：元素不存在则隐藏；元素存在且（文字检测 OR 比对结果）有匹配则显示，title 为多行合并。
+   */
+  refreshBulbState() {
+    if (!this.textIndicatorBulb) return;
+    const monitoredElement = document.querySelector(this.config.targetSelector);
+    if (!monitoredElement) {
+      this.textIndicatorBulb.style.display = 'none';
+      this.textIndicatorBulb.classList.remove('blinking-red');
+      this.textIndicatorBulb.title = '';
+      this._lastBulbShown = false;
+      return;
+    }
+    const textParts = this.lastTextCheckMatches || [];
+    const compareParts = this.lastCompareResultMatches || [];
+    const hasContent = textParts.length > 0 || compareParts.length > 0;
+    if (!hasContent) {
+      this.textIndicatorBulb.style.display = 'none';
+      this.textIndicatorBulb.classList.remove('blinking-red');
+      this.textIndicatorBulb.title = '';
+      this._lastBulbShown = false;
+      return;
+    }
+    const allLines = [...textParts, ...compareParts];
+    const tooltipText = allLines.join('\n');
+    this.textIndicatorBulb.style.display = 'block';
+    this.textIndicatorBulb.classList.add('blinking-red');
+    this.textIndicatorBulb.title = tooltipText;
+    if (!this._lastBulbShown) {
+      this._lastBulbShown = true;
+    }
+  }
+
+  /**
+   * 在 targetSelector 子树内定位业务 key：遍历 infoTable 的每一行，
+   * 找到 name === businessKeyName 的行，取其 desc 文本缓存到 lastBusinessTitle。
+   * 抓不到时回退到 URL pathname；窗口内短暂匹配不上时保留上一次缓存值。
+   */
+  refreshBusinessTitle(scopeElement) {
+    const cfg = this.config.infoTable;
+    const targetName = this.config.businessKeyName;
+    if (scopeElement && cfg && cfg.selector && targetName) {
+      const tableEl = scopeElement.querySelector(cfg.selector);
+      if (tableEl) {
+        const rows = tableEl.querySelectorAll(cfg.rowSelector);
+        for (const row of rows) {
+          const nameEl = row.querySelector(cfg.nameSelector);
+          const nameText = nameEl && nameEl.textContent ? nameEl.textContent.replace(/\s+/g, ' ').trim() : '';
+          if (nameText === targetName) {
+            const descEl = row.querySelector(cfg.descSelector);
+            const descText = descEl && descEl.textContent ? descEl.textContent.replace(/\s+/g, ' ').trim() : '';
+            if (descText) {
+              this.lastBusinessTitle = descText;
+              return;
+            }
+          }
+        }
+      }
+    }
+    // 没匹配到：若之前也没缓存过，回退到 URL pathname；否则保留上一次缓存值
+    if (!this.lastBusinessTitle) {
+      this.lastBusinessTitle = window.location.pathname || 'unknown';
+    }
+  }
+
+  /** 把一条计时样本发给 background 写入 IndexedDB。duration 保持原值（含 2000ms 初始偏移）。 */
+  recordSample(type, duration) {
+    // 统计开关控制：关闭时不记录样本
+    if (!this.config.enableStats) return;
+
+    // element 样本携带表快照，button 样本不携带（每次提交可能变化，窗口关闭时表是最终态）
+    const tableSnapshot = (type === 'element' && this.lastTableSnapshot) ? this.lastTableSnapshot : null;
+    const sample = {
+      business: this.lastBusinessTitle || (window.location.pathname || 'unknown'),
+      type,
+      duration,
+      ts: Date.now(),
+      tableSnapshot: tableSnapshot, // Phase 2 填充：element 样本带表快照，button 样本为 null
+    };
+    chrome.runtime.sendMessage({ type: 'addSample', sample }, (response) => {
+      if (chrome.runtime.lastError || !response || !response.success) {
+        console.error('[Content] 样本写入失败:', chrome.runtime.lastError || response);
+      }
+    });
+  }
+
+  /** 每 5 秒拉一次当前业务的平均值，刷新浮窗「平均 Xs」显示。改为查全局平均值，不依赖窗口状态。 */
+  startAvgRefresh() {
+    if (this.avgRefreshInterval) clearInterval(this.avgRefreshInterval);
+    this.refreshAverages();
+    this.avgRefreshInterval = setInterval(() => this.refreshAverages(), 5000);
+  }
+
+  refreshAverages() {
+    // 统计开关控制：关闭时不刷新平均值
+    if (!this.config.enableStats) return;
+    if (!this.isWidgetVisible) return;
+    // 浮窗显示今日平均：传递 timeRange: 'today'
+    chrome.runtime.sendMessage({ type: 'queryAllAvg', timeRange: 'today' }, (response) => {
+      if (chrome.runtime.lastError || !response || !response.success) return;
+      const allAvgs = response.data || [];
+
+      // 计算全局平均（作为找不到当前业务时的 fallback）
+      const globalElAvg = allAvgs.reduce((sum, a) => sum + (a.elementAvg || 0) * a.elementCount, 0) / (allAvgs.reduce((sum, a) => sum + a.elementCount, 0) || 1);
+      const globalBtnAvg = allAvgs.reduce((sum, a) => sum + (a.buttonAvg || 0) * a.buttonCount, 0) / (allAvgs.reduce((sum, a) => sum + a.buttonCount, 0) || 1);
+
+      // 平均值已移至 popup 显示，浮窗不再刷新平均值
+    });
+  }
+
+  /**
+   * 解析业务信息表，返回所有行的 {nameText: descText, ...} 对象。
+   * Phase 2 用：窗口关闭时把整表快照存进 element 样本的 tableSnapshot 字段。
+   */
+  parseTable(tableEl) {
+    const cfg = this.config.infoTable;
+    if (!tableEl || !cfg) return null;
+    const rows = tableEl.querySelectorAll(cfg.rowSelector);
+    const snapshot = {};
+    rows.forEach(row => {
+      const nameEl = row.querySelector(cfg.nameSelector);
+      const descEl = row.querySelector(cfg.descSelector);
+      const name = nameEl && nameEl.textContent ? nameEl.textContent.replace(/[:：]/g, '').replace(/\s+/g, ' ').trim() : '';
+      const desc = descEl && descEl.textContent ? descEl.textContent.replace(/\s+/g, ' ').trim() : '';
+      if (name) snapshot[name] = desc; // 重复 name 时后者覆盖前者
+    });
+    return Object.keys(snapshot).length > 0 ? snapshot : null;
+  }
+
+  startElementMonitoring() {
+    const interval = typeof this.config.monitorInterval === 'number' && !isNaN(this.config.monitorInterval) && this.config.monitorInterval > 0
+      ? this.config.monitorInterval 
+      : 10; // 默认值
+    
+    this.elementInterval = setInterval(() => {
+      const element = document.querySelector(this.config.targetSelector);
+      const elementExists = element !== null;
+
+      if (elementExists) {
+        // 窗口打开期间持续刷新业务 title（业务 key 缓存，关闭时用最后值）
+        this.refreshBusinessTitle(element);
+        // 持续缓存表快照（窗口关闭时 element 样本会携带）
+        this.lastTableSnapshot = this.parseTable(element);
+        // 确保 elementTimer 是数字类型
+        if (typeof this.elementTimer !== 'number' || isNaN(this.elementTimer)) {
+          this.elementTimer = 0;
+        }
+        if (this.elementTimer === 0) {
+          this.elementTimer = 2000;
+        } else {
+          this.elementTimer += interval;
+        }
+      } else {
+        // 边沿：元素消失，把累计时长记为一条 element 样本（保持原值，含 2000ms 初始偏移）
+        if (this.elementTimer > 0) this.recordSample('element', this.elementTimer);
+        this.elementTimer = 0;
+      }
+
+      this.refreshBulbState();
+      this.updateElementTimer();
+    }, interval);
+  }
+
+  startButtonMonitoring() {
+    const interval = typeof this.config.monitorInterval === 'number' && !isNaN(this.config.monitorInterval) && this.config.monitorInterval > 0
+      ? this.config.monitorInterval
+      : 10; // 默认值
+
+    this.buttonInterval = setInterval(() => {
+      const button = document.querySelector(this.config.buttonSelector);
+
+      if (button) {
+        const isUnclickable = button.disabled || button.classList.contains('disabled');
+
+        if (isUnclickable) {
+          if (typeof this.buttonTimer !== 'number' || isNaN(this.buttonTimer)) {
+            this.buttonTimer = 0;
+          }
+          if (this.buttonTimer === 0) {
+            this.buttonTimer = 2000;
+          } else {
+            this.buttonTimer += interval;
+          }
+        } else {
+          // 边沿：按钮恢复可点击，记一条 button 样本
+          if (this.buttonTimer > 0) this.recordSample('button', this.buttonTimer);
+          this.buttonTimer = 0;
+        }
+      } else {
+        // 边沿：按钮元素消失（通常窗口关闭连带），记一条 button 样本
+        if (this.buttonTimer > 0) this.recordSample('button', this.buttonTimer);
+        this.buttonTimer = 0;
+      }
+
+      this.updateButtonTimer();
+    }, interval);
+  }
+
+  updateElementTimer() {
+    if (typeof this.elementTimer !== 'number' || isNaN(this.elementTimer)) {
+      console.warn('[Content Script] ⚠️ elementTimer 不是有效数字，重置为 0:', this.elementTimer);
+      this.elementTimer = 0;
+    }
+    
+    const seconds = Math.floor(this.elementTimer / 1000);
+    const timeString = this.formatTime(this.elementTimer);
+    if (this.isWidgetVisible) {
+      const elementTimerEl = document.getElementById('element-timer');
+      if (elementTimerEl) {
+        elementTimerEl.textContent = timeString;
+        this.updateTimerColor('element-timer', seconds);
+      }
+    }
+  }
+
+  updateButtonTimer() {
+    if (typeof this.buttonTimer !== 'number' || isNaN(this.buttonTimer)) {
+      console.warn('[Content Script] ⚠️ buttonTimer 不是有效数字，重置为 0:', this.buttonTimer);
+      this.buttonTimer = 0;
+    }
+    
+    const seconds = Math.floor(this.buttonTimer / 1000);
+    const timeString = this.formatTime(this.buttonTimer);
+    if (this.isWidgetVisible) {
+      const buttonTimerEl = document.getElementById('button-timer');
+      if (buttonTimerEl) {
+        buttonTimerEl.textContent = timeString;
+        this.updateTimerColor('button-timer', seconds);
+      }
+    }
+  }
+
+  updateTimerColor(timerId, seconds) {
+    const timerElement = document.getElementById(timerId);
+    
+    if (seconds >= this.config.dangerTime) {
+      timerElement.className = 'timer-display timer-danger';
+    } else if (seconds >= this.config.warningTime) {
+      timerElement.className = 'timer-display timer-warning';
+    } else {
+      timerElement.className = 'timer-display timer-normal';
+    }
+  }
+
+  updateDisplay() {
+    this.updateElementTimer();
+    this.updateButtonTimer();
+  }
+  
+  /** 解析比对结果、更新 lastCompareResultMatches；若浮窗可见则更新浮窗内比对结果区域。 */
+  updateCompareResults(compareResults) {
+    // 停止监控后忽略后端响应，避免灯泡/浮窗在 stop 之后仍被刷新。
+    if (!this.isMonitoring) {
+      return;
+    }
+    const matchedTexts = [];
+    compareResults.forEach((result) => {
+      if (result.matched) matchedTexts.push(result.resultName);
+    });
+    this.lastCompareResultMatches = matchedTexts;
+
+    if (this.timerWidget && this.isWidgetVisible) {
+      let compareSection = this.timerWidget.querySelector('.compare-results-section');
+      if (!compareSection) {
+        compareSection = document.createElement('div');
+        compareSection.className = 'compare-results-section';
+        compareSection.innerHTML = `
+          <div class="compare-results-header">请求响应</div>
+          <div class="compare-results-content" id="compare-results-content"></div>
+        `;
+        this.timerWidget.querySelector('.monitor-content').appendChild(compareSection);
+      }
+      
+      const contentEl = compareSection.querySelector('#compare-results-content');
+      if (contentEl) {
+        contentEl.innerHTML = '';
+        compareResults.forEach((result) => {
+          const resultItem = document.createElement('div');
+          resultItem.className = 'compare-result-item';
+          const icon = result.matched ? '✅' : '❌';
+          const statusClass = result.matched ? 'matched' : 'not-matched';
+          const statusText = result.matched ? '是' : '否';
+          
+          resultItem.innerHTML = `
+            <span class="compare-result-name">${result.resultName}:</span>
+            <span class="compare-result-status ${statusClass}">${icon} ${statusText}</span>
+          `;
+          contentEl.appendChild(resultItem);
+        });
+      }
+    }
+  }
+}
+
+// 初始化监控器
+const monitor = new ElementMonitor();

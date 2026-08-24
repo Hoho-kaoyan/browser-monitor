@@ -1,0 +1,141 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>元素监控器</title>
+  <link rel="stylesheet" href="popup.css">
+</head>
+<body>
+  <div class="popup-container">
+    <div class="header">
+      <h1>元素监控器</h1>
+      <div class="status-indicator" id="status-indicator">
+        <span class="status-dot"></span>
+        <span class="status-text">未启动</span>
+      </div>
+    </div>
+
+    <!-- <div class="config-section">
+      <div class="config-info">
+        <h3>当前配置</h3>
+        <div class="config-item">
+          <span class="config-label">目标元素选择器:</span>
+          <span class="config-value" id="current-targetSelector">#parent-id #child-id</span>
+        </div>
+        <div class="config-item">
+          <span class="config-label">按钮选择器:</span>
+          <span class="config-value" id="current-buttonSelector">#submit-button</span>
+        </div>
+        <div class="config-item">
+          <span class="config-label">警告时间:</span>
+          <span class="config-value" id="current-warningTime">5秒</span>
+        </div>
+        <div class="config-item">
+          <span class="config-label">危险时间:</span>
+          <span class="config-value" id="current-dangerTime">10秒</span>
+        </div>
+        <div class="config-note">
+          <small>配置在代码中设置，如需修改请编辑 content.js 文件</small>
+        </div>
+      </div>
+    </div> -->
+
+    <div class="config-section">
+      <div class="config-info">
+        <h3>显示设置</h3>
+        <div class="config-item">
+          <span class="config-label">计时器格式:</span>
+          <select id="timerFormatSelect" class="timer-format-select">
+            <option value="seconds">秒数 (90秒)</option>
+            <option value="mmss">分秒 (1:30)</option>
+          </select>
+        </div>
+      </div>
+    </div>
+
+
+    <div class="timer-display">
+      <div class="timer-item">
+        <span class="timer-label">元素计时:</span>
+        <span class="timer-value" id="element-timer-display">0</span>
+      </div>
+      <div class="timer-item">
+        <span class="timer-label">按钮计时:</span>
+        <span class="timer-value" id="button-timer-display">0</span>
+      </div>
+    </div>
+
+    <!-- 今日统计卡片 -->
+    <div class="today-stats-section">
+      <h3>今日统计</h3>
+      <div class="today-stats-cards">
+        <div class="today-stat-card">
+          <div class="stat-label">元素平均</div>
+          <div class="stat-value" id="today-element-avg">-</div>
+          <div class="stat-count" id="today-element-count">0 次</div>
+        </div>
+        <div class="today-stat-card">
+          <div class="stat-label">按钮平均</div>
+          <div class="stat-value" id="today-button-avg">-</div>
+          <div class="stat-count" id="today-button-count">0 次</div>
+        </div>
+      </div>
+    </div>
+
+    <div class="control-section">
+      <button id="toggleWidgetBtn" class="btn btn-primary">
+        <span class="btn-icon">👁️</span>
+        <span id="toggleWidgetText">显示浮窗</span>
+      </button>
+      <button id="stopBtn" class="btn btn-secondary">
+        <span class="btn-icon">⏹</span>
+        停止监控
+      </button>
+    </div>
+    
+    <div class="control-section">
+      <button id="restartBtn" class="btn btn-outline">
+        <span class="btn-icon">🔄</span>
+        重新启动
+      </button>
+    </div>
+
+    <div class="control-section">
+      <button id="openStatsBtn" class="btn btn-outline">
+        <span class="btn-icon">📊</span>
+        查看历史
+      </button>
+    </div>
+
+    <div class="info-section">
+      <div class="info-item">
+        <span class="info-label">当前页面:</span>
+        <span class="info-value" id="current-url">加载中...</span>
+      </div>
+      <div class="info-item">
+        <span class="info-label">插件版本:</span>
+        <span class="info-value">v2.6.0813</span>
+      </div>
+    </div>
+
+    <div class="help-section">
+      <details>
+        <summary>使用说明</summary>
+        <div class="help-content">
+          <p><strong>后台监控:</strong> 插件加载后自动开始监控，无论浮窗是否显示都会持续计时。</p>
+          <p><strong>浮窗控制:</strong> 点击"显示浮窗"/"隐藏浮窗"按钮控制计时器弹窗的显示。</p>
+          <p><strong>元素监控:</strong> 当指定类名的元素存在时从2秒开始计时，不存在时计时归零。</p>
+          <p><strong>按钮监控:</strong> 当按钮不可点击时从2秒开始计时，可点击时计时归零。</p>
+          <p><strong>颜色提示:</strong> 绿色=正常，黄色=警告，红色=危险。</p>
+          <p><strong>拖拽功能:</strong> 计时器弹窗可以拖拽移动位置。</p>
+          <p><strong>配置修改:</strong> 如需修改监控目标，请编辑 content.js 文件中的 targetSelector 配置。</p>
+          <p><strong>选择器语法:</strong> 支持CSS选择器，如 #parent #child 或 .class-name 等。</p>
+        </div>
+      </details>
+    </div>
+  </div>
+
+  <script src="popup.js"></script>
+</body>
+</html>

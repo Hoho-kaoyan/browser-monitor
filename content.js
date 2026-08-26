@@ -2,14 +2,30 @@
 // 核心链路（默认启用）：监控目标元素/按钮状态 → 计时；文字检测 + 比对结果 → 灯泡提示。
 // 拦截器链路（默认搁置）：注入拦截器 → ajaxResponse → background → backendResponse → updateCompareResults。启用方式见 ENABLE_GUIDE.md
 
+
 // ========== 新增：结果面板模块 ==========
+
+// 规则状态定义：每种状态独立图标 + 颜色类 + 文案（边界情况必须有明确文字提醒）
+const RULE_STATUS_DEFS = {
+  'loading':       { icon: '🔄', cls: 'status-loading', text: '检测中...' },
+  'loading-stuck': { icon: '⏳', cls: 'status-stuck',   text: '响应超时未返回' },
+  'capture-empty': { icon: '⚠️', cls: 'status-empty',   text: '未抓取到数据' },
+  'success':       { icon: '✅', cls: 'status-success', text: '查询成功' },
+  'empty':         { icon: '⚠️', cls: 'status-empty',   text: '未查询到结果' },
+  'error-timeout': { icon: '❌', cls: 'status-error',   text: '请求超时' },
+  'error-http':    { icon: '❌', cls: 'status-error',   text: '服务异常' },
+  'error-backend': { icon: '❌', cls: 'status-error',   text: '后端返回失败' },
+};
+
 class ResultPanel {
   constructor() {
     this.panel = null;
     this.isVisible = false;
     this.isMinimized = false;
     this.ruleResults = new Map();  // ruleId -> { status, data, error, timestamp }
-    this.expandedRules = new Set();  // ruleId -> 抓取区是否展开（仅项数 > 阈值时生效）
+    this.expandedRules = new Set();  // ruleId -> 抓取详情是否展开（默认收起）
+    this.expandedMulti = new Set();  // ruleId -> 多行命中列表是否展开
+    this.loadingTimers = new Map();  // ruleId -> loading 超时兜底定时器
     this.fontSize = 14; // 默认字号（px）
     this.minFontSize = 11;
     this.maxFontSize = 20;
@@ -343,13 +359,35 @@ class ResultPanel {
    */
   updateRuleResult(ruleId, result) {
     const existing = this.ruleResults.get(ruleId) || {};
-    //console.log(result)
     this.ruleResults.set(ruleId, {
       ...existing,   // 保留之前的数据（如有）
       ...result,
       timestamp: Date.now(),
     });
+
+    // loading 超时兜底：endpoint.timeout + 2s 无响应 → loading-stuck（防消息链路卡死）
+    this.clearLoadingTimer(ruleId);
+    if (result.status === 'loading') {
+      const rule = result.rule || existing.rule;
+      const timeoutMs = (rule?.endpoint?.timeout || 8000) + 2000;
+      const timer = setTimeout(() => {
+        const cur = this.ruleResults.get(ruleId);
+        if (cur && cur.status === 'loading') {
+          this.updateRuleResult(ruleId, { status: 'loading-stuck' });
+        }
+      }, timeoutMs);
+      this.loadingTimers.set(ruleId, timer);
+    }
+
     this.render();
+  }
+
+  clearLoadingTimer(ruleId) {
+    const timer = this.loadingTimers.get(ruleId);
+    if (timer) {
+      clearTimeout(timer);
+      this.loadingTimers.delete(ruleId);
+    }
   }
 
   /**
@@ -379,7 +417,7 @@ class ResultPanel {
       });
     });
 
-    // 绑定抓取区折叠切换
+    // 绑定抓取详情折叠切换（默认收起）
     content.querySelectorAll('.capture-toggle').forEach(el => {
       el.addEventListener('click', (e) => {
         const ruleId = e.target.dataset.ruleId;
@@ -391,34 +429,69 @@ class ResultPanel {
         this.render();
       });
     });
+
+    // 绑定多行命中列表展开切换
+    content.querySelectorAll('.multi-toggle').forEach(el => {
+      el.addEventListener('click', (e) => {
+        const ruleId = e.target.dataset.ruleId;
+        if (this.expandedMulti.has(ruleId)) {
+          this.expandedMulti.delete(ruleId);
+        } else {
+          this.expandedMulti.add(ruleId);
+        }
+        this.render();
+      });
+    });
   }
 
   /**
-   * 渲染单个规则卡片
+   * 渲染单个规则卡片（紧凑两列式）
    */
   renderRuleCard(ruleId, result) {
     const { rule, capturedData, status, data, error, timestamp } = result;
+    const def = RULE_STATUS_DEFS[status] || RULE_STATUS_DEFS['loading'];
 
-    // 状态图标和标题
-    let statusIcon, statusClass, statusText;
-    if (status === 'loading') {
-      statusIcon = '🔄';
-      statusClass = 'status-loading';
-      statusText = '检测中...';
-    } else if (status === 'success') {
-      statusIcon = '✅';
-      statusClass = 'status-success';
-      statusText = '检测成功';
-    } else if (status === 'error') {
-      statusIcon = '❌';
-      statusClass = 'status-error';
-      statusText = '检测失败';
-    }
-
-    // 时间格式化
+    // 时间格式化（状态行右侧弱化灰色）
     const timeStr = timestamp ? new Date(timestamp).toLocaleTimeString('zh-CN') : '';
 
-    // 抓取数据区域（遍历 capturedData，中文 name 当 label，超过阈值可折叠）
+    // 内容区域（按状态分流，每种边界情况都有明确文字提醒）
+    let contentHtml = '';
+    if (status === 'loading') {
+      contentHtml = '<div class="rule-loading">⏳ 正在检测，请稍候...</div>';
+    } else if (status === 'loading-stuck') {
+      contentHtml = `
+        <div class="rule-error">
+          <div class="error-message">⏳ 后端响应超时未返回</div>
+          <button class="retry-btn" data-rule-id="${ruleId}">重新检测</button>
+        </div>
+      `;
+    } else if (status === 'capture-empty') {
+      contentHtml = '<div class="rule-warn">⚠️ 未抓取到交易画面数据，请检查规则抓取配置</div>';
+    } else if (status === 'empty') {
+      contentHtml = '<div class="rule-warn">⚠️ 未在产品码表中查询到结果——请慎重核准！</div>';
+    } else if (status === 'success') {
+      contentHtml = this.renderResultFields(rule.resultFields, data, ruleId);
+    } else if (status === 'false') {
+      contentHtml = this.renderResultFields(rule.resultFields, data, ruleId);
+    } else if (status && status.startsWith('error-')) {
+      // 三类错误文案：仅超时提供重试（网络瞬时故障可自愈），科技类错误联系人工处理
+      let msg;
+      if (status === 'error-timeout') {
+        msg = `请求超时，请检查网络${error ? `（${error}）` : ''}`;
+      } else if (status === 'error-http') {
+        msg = `服务异常，请联系科技${error ? `（${error}）` : ''}`;
+      } else {
+        msg = `后端返回失败，请联系科技${error ? `（${error}）` : ''}`;
+      }
+      contentHtml = `
+        <div class="rule-error">
+          <div class="error-message">❌ ${msg}</div>
+          ${status === 'error-timeout' ? `<button class="retry-btn" data-rule-id="${ruleId}">重新检测</button>` : ''}
+        </div>
+      `;
+    }
+
+    // 抓取数据：默认收起的「详情」入口（排查时才看）
     let capturedHtml = '';
     const capturedEntries = capturedData
       ? Object.entries(capturedData).filter(([, v]) => v !== undefined && v !== null)
@@ -431,94 +504,78 @@ class ResultPanel {
         : capturedEntries;
 
       if (filteredEntries.length > 0) {
-        const FOLD_THRESHOLD = 3;
-        const overThreshold = filteredEntries.length > FOLD_THRESHOLD;
-        const showAll = !overThreshold || this.expandedRules.has(ruleId);
-
-        capturedHtml = '<div class="captured-section"><div class="section-title">📥 抓取数据';
-        if (overThreshold) {
-          capturedHtml += `<span class="capture-toggle" data-rule-id="${ruleId}">${showAll ? '收起 ▲' : `展开全部 (${filteredEntries.length}) ▼`}</span>`;
-        }
-        capturedHtml += '</div>';
-
-        filteredEntries.forEach(([name, value], idx) => {
-          const hidden = !showAll && idx >= FOLD_THRESHOLD;
-          capturedHtml += `
-            <div class="captured-item${hidden ? ' captured-item-hidden' : ''}">
-              <span class="captured-label">${name}:</span>
-              <span class="captured-value">${value}</span>
-            </div>
-          `;
-        });
-        capturedHtml += '</div>';
+        const expanded = this.expandedRules.has(ruleId);
+        capturedHtml = `
+          <div class="capture-toggle" data-rule-id="${ruleId}">${expanded ? '▾' : '▸'} 抓取详情(${filteredEntries.length}项)</div>
+          ${expanded ? `<div class="captured-list">${filteredEntries.map(([name, value]) => `
+            <div class="field-row">
+              <span class="field-label">${name}</span>
+              <span class="field-value" title="${this.escapeHtml(String(value))}">${this.escapeHtml(String(value))}</span>
+            </div>`).join('')}</div>` : ''}
+        `;
       }
     }
 
-    // 内容区域（返回结果）
-    let contentHtml = '';
-    if (status === 'loading') {
-      contentHtml = '<div class="rule-loading">⏳ 正在检测，请稍候...</div>';
-    } else if (status === 'success' && data) {
-      contentHtml = `
-        <div class="result-section">
-          <div class="section-title">📤 返回结果</div>
-          ${this.renderResultFields(rule.resultFields, data)}
-        </div>
-      `;
-    } else if (status === 'error') {
-      contentHtml = `
-        <div class="rule-error">
-          <div class="error-message">❌ ${error || '未知错误'}</div>
-          <button class="retry-btn" data-rule-id="${ruleId}">重新检测</button>
-        </div>
-      `;
-    }
-
     return `
-      <div class="rule-card ${statusClass}" data-rule-id="${ruleId}">
+      <div class="rule-card ${def.cls}" data-rule-id="${ruleId}">
         <div class="rule-header">
-          <span class="rule-status-icon">${statusIcon}</span>
+          <span class="rule-status-icon">${def.icon}</span>
           <span class="rule-name">${rule.name}</span>
-          <span class="rule-status-text">${statusText}</span>
+          <span class="rule-status-text">${def.text}</span>
+          ${timeStr ? `<span class="rule-time">${timeStr}</span>` : ''}
         </div>
         <div class="rule-content">
-          ${capturedHtml}
           ${contentHtml}
         </div>
-        ${timeStr ? `<div class="rule-footer">更新于 ${timeStr}</div>` : ''}
+        ${capturedHtml}
       </div>
     `;
   }
 
   /**
-   * 渲染结果字段
+   * 渲染结果字段（两列表格 + 多行命中展开）
    */
-  renderResultFields(resultFields, data) {
+  renderResultFields(resultFields, data, ruleId) {
     if (!resultFields || !data) return '<div class="panel-empty">无数据</div>';
+
+    // 提取数据行：支持 [row...] / {key: [row...]} / 单对象 三种结构
+    let rows = data;
+    if (!Array.isArray(data) && data && typeof data === 'object') {
+      const firstKey = Object.keys(data)[0];
+      rows = (firstKey && Array.isArray(data[firstKey])) ? data[firstKey] : [data];
+    }
+    if (!Array.isArray(rows) || rows.length === 0) rows = [data];
+
+    const flatData = rows[0] || {};
 
     let html = '<div class="result-fields">';
 
-    // 将数据拍平为单个对象（取第一行），支持数组结构
-    let flatData = data;
-    if (Array.isArray(data) && data.length > 0) {
-      flatData = data[0];
-    } else if (typeof data === 'object' && !Array.isArray(data)) {
-      // 可能是 {字段key: [{...}, {...}]} 格式
-      const firstKey = Object.keys(data)[0];
-      if (firstKey && Array.isArray(data[firstKey]) && data[firstKey].length > 0) {
-        flatData = data[firstKey][0];
-      }
-    }
-
-    resultFields.forEach(field => {
-      const value = flatData[field.key];
-      if (value === undefined || value === null) return;
-
-      html += this.renderField(field, value);
+    // key 匹配检测：全部取不到值时提示配置问题，与"无数据"区分
+    const matchedFields = resultFields.filter(f => {
+      const v = flatData[f.key];
+      return v !== undefined && v !== null;
     });
 
-    if (html === '<div class="result-fields">') {
-      html += '<div class="panel-empty">无可展示字段</div>';
+    if (matchedFields.length === 0) {
+      html += '<div class="rule-warn">⚠️ 返回字段与配置不匹配，请检查配置内容</div>';
+    } else {
+      matchedFields.forEach(field => {
+        html += this.renderField(field, flatData[field.key]);
+      });
+    }
+
+    // 多行命中：提示 + 卡片内展开列表（多行数据可能冲突，不能只静默看第一条）
+    if (rows.length > 1) {
+      const expanded = this.expandedMulti.has(ruleId);
+      html += `
+        <div class="multi-toggle" data-rule-id="${ruleId}">${expanded ? '▾ 收起全部' : `▸ 匹配到 ${rows.length} 条，当前展示第 1 条，展开全部`}</div>
+        ${expanded ? `<div class="multi-list">${rows.map((row, idx) => `
+          <div class="multi-row">
+            <div class="multi-row-title">第 ${idx + 1} 条</div>
+            ${resultFields.filter(f => row[f.key] !== undefined && row[f.key] !== null)
+              .map(f => this.renderField(f, row[f.key])).join('')}
+          </div>`).join('')}</div>` : ''}
+      `;
     }
 
     html += '</div>';
@@ -526,25 +583,29 @@ class ResultPanel {
   }
 
   /**
-   * 渲染单个字段
+   * 渲染单个字段（两列布局，长值截断悬停，空串灰色「—」）
    */
   renderField(field, value) {
     const { label, key, format } = field;
 
+    const isEmptyStr = value === '';
+    const displayValue = isEmptyStr ? '—' : value;
+
     let valueHtml = '';
     let valueClass = '';
+    let titleAttr = '';
 
     switch (format) {
       case 'badge':
-        valueHtml = this.renderBadge(value);
+        valueHtml = this.renderBadge(displayValue);
         valueClass = 'field-badge';
         break;
       case 'number':
-        valueHtml = `⭐ ${value}`;
+        valueHtml = `⭐ ${displayValue}`;
         valueClass = 'field-number';
         break;
       case 'warning':
-        valueHtml = `⚠️ ${value}`;
+        valueHtml = `⚠️ ${displayValue}`;
         valueClass = 'field-warning';
         break;
       case 'progress':
@@ -561,17 +622,29 @@ class ResultPanel {
         valueHtml = `<a href="${value}" target="_blank" class="field-link">🔗 查看详情</a>`;
         valueClass = 'field-link';
         break;
-      default: // text
-        valueHtml = String(value);
-        valueClass = 'field-text';
+      default: // text：超长截断，title 悬停显示全文
+        titleAttr = ` title="${this.escapeHtml(String(value))}"`;
+        valueHtml = this.escapeHtml(String(displayValue));
+        valueClass = isEmptyStr ? 'field-text field-empty-value' : 'field-text';
     }
 
     return `
-      <div class="result-field ${valueClass}">
-        <span class="field-label">${label}:</span>
-        <span class="field-value">${valueHtml}</span>
+      <div class="field-row">
+        <span class="field-label">${label}</span>
+        <span class="field-value ${valueClass}"${titleAttr}>${valueHtml}</span>
       </div>
     `;
+  }
+
+  /**
+   * HTML 转义（值展示与 title 属性防注入/防属性截断）
+   */
+  escapeHtml(str) {
+    return str
+      .replace(/&/g, '&amp;')
+      .replace(/</g, '&lt;')
+      .replace(/>/g, '&gt;')
+      .replace(/"/g, '&quot;');
   }
 
   /**
@@ -724,17 +797,14 @@ class ConditionWatcher {
    * 评估单条条件
    */
   evaluateCondition(condition) {
-    const { type, selector, value, pattern, attr, tableSelector, fieldName } = condition;
+    const { type, selector, value, pattern, attr } = condition;
 
     const element = document.querySelector(selector);
-    if (!element && type !== 'tableFieldNotEmpty') return false;
+    if (!element) return false;
 
     switch (type) {
       case 'textContains':
         return element.textContent.includes(value);
-
-      case 'textNotContains':
-        return !element.textContent.includes(value);
 
       case 'textEquals':
         return element.textContent.trim() === value;
@@ -764,21 +834,6 @@ class ConditionWatcher {
       case 'attrContains':
         const attrValue = element.getAttribute(attr) || '';
         return attrValue.includes(value);
-
-      case 'tableFieldNotEmpty': {
-        // 检查指定表格中特定字段的值是否不为空
-        const root = document.querySelector(tableSelector);
-        if (!root) return false;
-        const rows = root.querySelectorAll('.bfe-form-item');
-        for (const row of rows) {
-          const label = row.querySelector('.bfe-form-item__label');
-          const value = row.querySelector('.bfe-form-item__content .show-tool-tip .bfe-input__inner');
-          if (label && label.textContent.replace(/[:：]/g, '').trim() === fieldName) {
-            return !!(value && value.textContent.trim());
-          }
-        }
-        return false;
-      }
 
       default:
         console.warn('[ConditionWatcher] 未知的条件类型:', type);
@@ -882,6 +937,140 @@ class ContentCapture {
 
     return result;
   }
+
+  /**
+   * 从表快照中获取联机交易码（businessKeyName）
+   * @param {Object} config - ElementMonitor.config（包含 infoTable 配置）
+   * @returns {string|null} - 交易码，如 '57013' / '21076'
+   */
+  static getBusinessKeyName(config) {
+    if (!config.infoTable || !config.businessKeyName) return null;
+
+    const infoTable = ContentCapture.captureTable(config.infoTable);
+    console.log(infoTable)
+    const businessKeyName = infoTable[config.businessKeyName];
+    // 去除可能的空格/前缀，提取纯数字交易码
+    if (!businessKeyName) return null;
+    return businessKeyName.trim();
+  }
+
+  /**
+   * 应用字段映射（按联机交易码动态选择字段名）
+   * @param {Object} rawData - 原始抓取数据（capturedData）
+   * @param {Object} fieldMappings - 字段映射配置
+   * @param {string} businessKeyName - 联机交易码
+   * @returns {Object} - 映射后的数据
+   */
+  static applyFieldMappings(rawData, fieldMappings, businessKeyName) {
+    if (!fieldMappings || typeof fieldMappings !== 'object') return rawData;
+
+    const mapping = fieldMappings[businessKeyName] || fieldMappings['default'] || {};
+    const mapped = {};
+
+    for (const [targetKey, sourceKey] of Object.entries(mapping)) {
+      mapped[targetKey] = rawData[sourceKey] || null;
+    }
+
+    return { ...rawData, ...mapped };
+  }
+
+  /**
+   * 从原始抓取数据中提取并增强汇率相关字段
+   * @param {Object} capturedData - 抓取的表格数据（name → value）
+   * @param {Object} rule - 规则配置
+   * @param {string} businessKeyName - 联机交易码
+   * @returns {Object} - 增强后的数据（包含场景、币种代码、最终汇率）
+   */
+  static enrichForexData(capturedData, rule, businessKeyName) {
+    if (!capturedData || typeof capturedData !== 'object') return capturedData;
+
+    // 1. 解析无 label 币种行（格式：0xx-JPY-日元），建立行号映射
+    const currencyMap = {};
+    const entries = Object.entries(capturedData);
+
+    entries.forEach(([name, value], index) => {
+      const match = value && String(value).match(/^\d+-(\w+)-/);
+      if (match) {
+        const code = match[1];
+        currencyMap[`row_${index}`] = { code, raw: value, index };
+      }
+    });
+
+    // 2. 找到"转出币种"和"转入币种"的行号
+    const fieldMapping = rule.fieldMappings[businessKeyName] || rule.fieldMappings['default'] || {};
+    const outCurrencyField = fieldMapping['outCurrency'];
+    const inCurrencyField = fieldMapping['inCurrency'];
+
+    let outRowIndex = -1, inRowIndex = -1;
+    entries.forEach(([name], index) => {
+      if (name === outCurrencyField) outRowIndex = index;
+      if (name === inCurrencyField) inRowIndex = index;
+    });
+
+    // 3. 按位置归属：离谁近归谁（无 label 币种行归属到最近的币种字段）
+    let outCurrencyCode = null, inCurrencyCode = null;
+    Object.entries(currencyMap).forEach(([key, { code, index }]) => {
+      const distToOut = Math.abs(index - outRowIndex);
+      const distToIn = Math.abs(index - inRowIndex);
+
+      if (distToOut < distToIn) {
+        outCurrencyCode = code;
+      } else {
+        inCurrencyCode = code;
+      }
+    });
+
+    // 4. 读取有 label 行的币种值（兜底：无 label 行解析失败时）
+    if (!outCurrencyCode && capturedData[outCurrencyField]) {
+      const match = String(capturedData[outCurrencyField]).match(/^(\w+)-/);
+      if (match) outCurrencyCode = match[1];
+    }
+    if (!inCurrencyCode && capturedData[inCurrencyField]) {
+      const match = String(capturedData[inCurrencyField]).match(/^(\w+)-/);
+      if (match) inCurrencyCode = match[1];
+    }
+
+    // 5. 场景判断（转出 CNY → 购汇；转入 CNY → 结汇）
+    const cnyCode = rule.cnyCode || 'CNY';
+    let scenario = '';
+    if (outCurrencyCode === cnyCode && inCurrencyCode !== cnyCode) {
+      scenario = '购汇';
+    } else if (inCurrencyCode === cnyCode && outCurrencyCode !== cnyCode) {
+      scenario = '结汇';
+    } else {
+      scenario = ''; // 兜底：都是 CNY 或都不是 CNY，无法判断
+    }
+
+    // 6. 提取数值
+    const baseRate = parseFloat(capturedData[fieldMapping['baseRate']]) || 0;
+    const bp = parseFloat(capturedData[fieldMapping['bp']]) || 0;
+
+    // 7. 计算最终汇率
+    let finalRate = null;
+    const isSpecial = rule.specialCurrencies?.includes(outCurrencyCode) ||
+                      rule.specialCurrencies?.includes(inCurrencyCode);
+    if (baseRate > 0) {
+      if (isSpecial) {
+        // 特殊币种：BP / 10000（BP 先 × 100，再除以 10000 = BP / 100）
+        finalRate = baseRate + bp / 10000;
+      } else {
+        // 非特殊币种：BP / 100
+        finalRate = baseRate + bp / 100;
+      }
+    }
+
+    return {
+      ...capturedData,
+      scenario,
+      outCurrency: outCurrencyCode || capturedData[outCurrencyField],
+      outAmount: capturedData[fieldMapping['outAmount']],
+      inCurrency: inCurrencyCode || capturedData[inCurrencyField],
+      inAmount: capturedData[fieldMapping['inAmount']],
+      baseRate: baseRate || null,
+      bp: bp || 0,
+      finalRate: finalRate,
+    };
+  }
 }
 
 // ========== ElementMonitor 类保持不变 ==========
@@ -902,35 +1091,43 @@ class ElementMonitor {
     this.avgRefreshInterval = null;
     this.timerFormat = 'seconds';
     this.config = {
-      enableStats: true, // 启用统计功能：控制样本记录、平均值显示、查看历史等
-      targetSelector: '#parent-id #child-id', // 在这里配置目标元素选择器
-      // 业务信息表结构（Phase 1 业务 key 定位 + Phase 2 表格快照抓取共用）
+      // 在这里配置目标元素类选择器
+      enableStats:true,
+      // targetSelector: '#app > #authorize', //生产环境
+      targetSelector: '#authorize', //测试环境
+      // buttonSelector: '#authorize > div > div.box > div.box_content.bl-box-content > div > div > div.box_portrait > div > div > div.btn_grp > button.bfe-button--default', // 在这里配置按钮选择器
+      buttonSelector: '#app > #authorize > div > div.box > div.box_content.bl-box-content > div > div > div.box_portrait > div > div > div.btn_grp > button.bfe-button--default',
+      warningTime: 300, // 警告时间（秒）
+      dangerTime: 600, // 危险时间（秒）#authorize > div > div.box > div.box_content.bl-box-content > div > div > div.box_portrait > div > div.active.resizable.vdr > div.btn_grp > button.bfe-button.bfe-button--default.bfe-elevation-4
       infoTable: {
-        selector: '.prompt-table-common', // 表根，在 targetSelector 子树内查找
+        scopeSelector: '.prompt-table-common', // 表根，在 targetSelector 子树内查找
         rowSelector: '.content',          // 每行一个 name-desc 对
         nameSelector: '.name',
         descSelector: '.desc',
       },
-      businessKeyName: '交易码', // 表中 name 等于此值的行，取其 desc 作为业务分组 key
-      // 按钮定位配置：优先在稳定容器内按按钮文本定位，找不到时再使用 fallbackSelector / buttonSelector 兜底。
-      buttonTarget: {
-        scopeSelector: '#parent-id #child-id',
-        texts: ['提交'],
-        matchMode: 'contains', // contains / exact / regex
-        fallbackSelector: '#submit-button',
-        candidateSelector: 'button, [role="button"], input[type="button"], input[type="submit"], a'
-      },
-      buttonSelector: '#submit-button', // 兼容旧配置：buttonTarget 未命中时使用
-      warningTime: 5, // 警告时间（秒）
-      dangerTime: 10, // 危险时间（秒）
-      monitorInterval: 100, // 监控间隔（毫秒），10ms 过于激进会拖慢宿主页面，100ms 人眼无感知
-      // 文字检测：selector 为元素选择器，texts 为要匹配的文本数组（任一匹配即写入 lastTextCheckMatches，灯泡由 refreshBulbState 统一显示）
+      businessKeyName: '联机交易码', 
+      // 文字检测配置：每个元素可以匹配多个文本
+      // 配置格式：数组中的每个对象代表一个要监控的元素
+      // selector: CSS选择器，用于查找页面元素
+      // texts: 字符串数组，包含该元素需要检测的所有文本（任一匹配即触发）
+      // 示例配置：
+      // textCheckConfig: [
+      //   { selector: '#element1', texts: ['特定文字1', '特定文字2'] },
+      //   { selector: '#element2', texts: ['特定文字3'] },
+      //   { selector: '.class-name', texts: ['文本4', '文本5'] }
+      // ]
+      // 说明：
+      // - 配置了几个元素，浮窗下方就会显示几个灯泡
+      // - 灯泡默认不显示，只有当元素包含配置的任一文本时才显示并闪烁
+      // - 鼠标悬停在灯泡上可以查看匹配的所有文本
       textCheckConfig: [
-        { selector: '.opr-toplist1-table_544Ty', texts: ['春天'] },
+        // 在此添加你的文字检测配置
+        { selector: '#app > #authorize .box_check_table .intelligent-audit__wrap', texts: ['不通过-金额超限需审批','不通过-需管理授权','余额超限需审批'] },//智能审核结果
+        { selector: '#app > #authorize .approvalTable', texts: ['议价利率','手工汇率','多日频繁提取外钞'] },// 核准点提示
+        { selector: '#app > #authorize .ac_d', texts: ['拒绝后重新提交的授权'] },// 提示栏位
       ],
       blinkFrequency: 1000, // 闪烁频率（毫秒），默认1秒，可调整闪烁速度
       bulbSize: 1.5, // 灯泡大小倍数，默认1.0（可以调整，如0.8表示80%大小，1.5表示150%大小）
-
       // ========== 结果面板监控规则配置 ==========
       // 监控规则配置（触发条件 + 抓取 + 后端调用 + 结果展示）
       watchRules: [
@@ -978,7 +1175,7 @@ class ElementMonitor {
           //   backend/app_code/lookup_service.py 的 use_like=True 路径），需要截取
           //   前缀编码才能命中 rules_18 sheet（"18单位定期存款整合表"）的 4 位产品码。
           matchKeysMap: {
-            '产品大类': { target: '产品类型', truncate: 4 },
+            '产品大类': { target: '产品大类', truncate: 4 },
             '产品子类': { target: '产品子类', truncate: 4 },
           },
           // 调用 approval-helper 接口
@@ -1007,117 +1204,7 @@ class ElementMonitor {
             { key: '是否可议价', label: '是否可议价', format: 'badge' },
           ],
         },
-        // // ========== 测试规则 1 - 订单面板（新格式：table 自动解析）==========
-        // {
-        //   id: 'rule-1',
-        //   name: '订单面板',
-        //   conditions: {
-        //     logic: 'AND',
-        //     items: [
-        //       {
-        //         type: 'textContains',
-        //         selector: '#order-panel .title',
-        //         value: '订单',
-        //       },
-        //       {
-        //         type: 'textNotEmpty',
-        //         selector: '#order-panel .order-id',
-        //       },
-        //     ],
-        //   },
-        //   // 满足条件后，自动解析面板表格（name→value），无需逐字段配置 selector/label
-        //   table: {
-        //     scopeSelector: '#order-panel',
-        //     rowSelector: '.info-row',
-        //     nameSelector: '.info-label',
-        //     descSelector: '.info-value',
-        //   },
-        //   // 可选：captureSelectors 抓表格外的零散字段；payloadTemplate 把中文 name 映射成英文 key 发后端
-        //   // 调用后端接口配置
-        //   endpoint: {
-        //     url: 'http://localhost:5001/api/analyze',
-        //     method: 'POST',
-        //     timeout: 8000,
-        //   },
-        //   // 展示后端返回的哪些字段
-        //   resultFields: [
-        //     { key: 'checkResult', label: '核验结果', format: 'badge' },
-        //     { key: 'riskLevel', label: '风险等级', format: 'badge' },
-        //     { key: 'suggestion', label: '建议', format: 'text' },
-        //     { key: 'score', label: '评分', format: 'number' },
-        //   ],
-        // },
-        // // 示例规则 2 - 用户面板
-        // {
-        //   id: 'rule-2',
-        //   name: '用户面板',
-        //   conditions: {
-        //     logic: 'AND',
-        //     items: [
-        //       {
-        //         type: 'textContains',
-        //         selector: '#user-panel .title',
-        //         value: '用户',
-        //       },
-        //       {
-        //         type: 'textNotEmpty',
-        //         selector: '#user-panel .user-id',
-        //       },
-        //     ],
-        //   },
-        //   table: {
-        //     scopeSelector: '#user-panel',
-        //     rowSelector: '.info-row',
-        //     nameSelector: '.info-label',
-        //     descSelector: '.info-value',
-        //   },
-        //   endpoint: {
-        //     url: 'http://localhost:5001/api/analyze',
-        //     method: 'POST',
-        //     timeout: 8000,
-        //   },
-        //   resultFields: [
-        //     { key: 'checkResult', label: '核验结果', format: 'badge' },
-        //     { key: 'riskLevel', label: '风险等级', format: 'badge' },
-        //     { key: 'suggestion', label: '建议', format: 'text' },
-        //     { key: 'score', label: '评分', format: 'number' },
-        //   ],
-        // },
-        // // 示例规则 3 - 空值测试
-        // {
-        //   id: 'rule-3',
-        //   name: '空值测试',
-        //   conditions: {
-        //     logic: 'AND',
-        //     items: [
-        //       {
-        //         type: 'textContains',
-        //         selector: '#empty-panel .title',
-        //         value: '测试',
-        //       },
-        //       {
-        //         type: 'textNotEmpty',
-        //         selector: '#empty-panel .empty-field',
-        //       },
-        //     ],
-        //   },
-        //   table: {
-        //     scopeSelector: '#empty-panel',
-        //     rowSelector: '.info-row',
-        //     nameSelector: '.info-label',
-        //     descSelector: '.info-value',
-        //   },
-        //   endpoint: {
-        //     url: 'http://localhost:5001/api/analyze',
-        //     method: 'POST',
-        //     timeout: 8000,
-        //   },
-        //   resultFields: [
-        //     { key: 'checkResult', label: '测试结果', format: 'badge' },
-        //     { key: 'message', label: '消息', format: 'text' }
-        //   ],
-        // },
-        // 规则 4 - 利率提示 条件：核准点触发“修改议价利率”
+        // 示例规则 4 - 真实页面（box_review_form 结构，所有tab）
         {
           id: 'rule-4',
           name: '单位定期存款提示',
@@ -1127,11 +1214,11 @@ class ElementMonitor {
             items: [
               {
                 type: 'elementExists',
-                selector: '.approvalTable',  // 核准点提示div存在
+                selector: '.approvalTable .bfe-table__row',  // 核准点提示div存在
               },
               {
                 type: 'textContains',
-                selector: '.approvalTable span', //找approval
+                selector: '.approvalTable .bfe-table__body', //找approval
                 value: '修改议价利率'  // 包含“修改议价利率字样”
               },
             ],
@@ -1178,9 +1265,7 @@ class ElementMonitor {
             { key: '是否可议价', label: '是否可议价', format: 'badge' },
           ],
 
-        },        
-        
-        
+        },
         // 规则 5 - 利率提示 条件：核准点不触发“修改议价利率”、产品类型、产品子类不为空
         {
           id: 'rule-5',
@@ -1249,6 +1334,89 @@ class ElementMonitor {
             { key: '一级分行审批上限', label: '一级分行审批上限', format: 'text' },
             { key: '对应审批表述（BP）', label: '对应审批表述（BP）', format: 'text' },
             { key: '是否可议价', label: '是否可议价', format: 'badge' },
+          ],
+        },     
+        // ========== 汇率监控规则（新增：按联机交易码动态映射字段 + 前端计算） ==========
+        {
+          id: 'rule-forex',
+          name: '汇率监控',
+          // 触发条件：交易画面存在（具体条件根据实际页面调整）
+          conditions: {
+            logic: 'AND',
+            items: [
+              {
+                type: 'elementExists',
+                selector: '.approvalTable .bfe-table__row',  // 核准点提示div存在
+              },
+              {
+                type: 'textContains',
+                selector: '.approvalTable .bfe-table__body', //找approval
+                value: '手工汇率'  // 包含“修改议价利率字样”
+              },
+            ],
+          },
+          // 复用 rule-4 的 table 配置
+          table: {
+            scopeSelector: '.box_review_form',
+            rowSelector: '.bfe-form-item',
+            nameSelector: '.bfe-form-item__label',
+            descSelector: '.bfe-form-item__content .show-tool-tip .bfe-input__inner',
+          },
+          // 字段映射：按联机交易码（businessKeyName）动态选择字段名
+          fieldMappings: {
+            '57013': {
+              manualRate: '转出手工汇率',      // 入口判断字段
+              outCurrency: '转出币种',
+              outAmount: '转出金额',
+              inCurrency: '转入币种',
+              inAmount: '转入金额',
+              baseRate: '基准汇率',
+              bp: '优惠BP',
+            },
+            '21076': {
+              manualRate: '手工汇率',
+              outCurrency: '卖出币种',
+              outAmount: '卖出金额',
+              inCurrency: '买入币种',
+              inAmount: '买入金额',
+              baseRate: '基准汇率',
+              bp: 'BP',
+            },            
+            '21077': {
+              manualRate: '转出手工汇率',
+              outCurrency: '',
+              outAmount: '待核查金额',
+              inCurrency: '买入币种',
+              inAmount: '实际付款金额',
+              baseRate: '基准汇率',
+              bp: 'BP',
+            },
+
+            // 默认兜底（交易码不匹配时使用）
+            'default': {
+              manualRate: '转入手工汇率',
+              outCurrency: '转出币种',
+              outAmount: '转出金额',
+              inCurrency: '转入币种',
+              inAmount: '转入金额',
+              baseRate: '基准汇率',
+              bp: '优惠BP',
+            },
+          },
+          // 特殊币种配置（可扩展）
+          specialCurrencies: ['JPY', 'KRW'],
+          // 人民币代码（用于判断场景）
+          cnyCode: 'CNY',
+          // 展示字段（不需要后端接口，纯前端抓取+计算）
+          resultFields: [
+            { key: 'scenario', label: '场景', format: 'text' },
+            { key: 'outCurrency', label: '转出币种', format: 'text' },
+            { key: 'outAmount', label: '转出金额', format: 'text' },
+            { key: 'inCurrency', label: '转入币种', format: 'text' },
+            { key: 'inAmount', label: '转入金额', format: 'text' },
+            { key: 'baseRate', label: '基准汇率', format: 'number' },
+            { key: 'bp', label: '优惠BP值', format: 'number' },
+            { key: 'finalRate', label: '最终汇率', format: 'number' },
           ],
         },
       ],
@@ -1319,8 +1487,6 @@ class ElementMonitor {
     this.initConditionWatcher();
 
     chrome.runtime.onMessage.addListener((request, sender, sendResponse) => {
-      console.log("requesttype",request.type)
-      console.log("到达content")
       if (request.action === 'toggleWidget') {
         this.toggleWidget();
         sendResponse({success: true, isVisible: this.isWidgetVisible});
@@ -1344,7 +1510,6 @@ class ElementMonitor {
         return true;
       } else if (request.type === 'watchEndpointResponse') {
         // 新增：处理后端接口返回
-        console.log("处理后端接口返回")
         this.handleWatchEndpointResponse(request);
         return true;
       }
@@ -1395,6 +1560,59 @@ class ElementMonitor {
       ...ContentCapture.captureElements(rule.captureSelectors),
     };
 
+    // 1.5 前置校验：有效抓取条目为 0 时直接进入 capture-empty 态，不发请求
+    // （有效 = 值非 null/undefined，交给开发者排查抓取配置是否失效）
+    const hasCaptured = Object.values(capturedData).some(v => v !== undefined && v !== null);
+    if (!hasCaptured) {
+      this.resultPanel.show();
+      this.resultPanel.updateRuleResult(rule.id, {
+        rule: rule,
+        capturedData: capturedData,
+        status: 'capture-empty',
+        data: null,
+        error: null,
+      });
+      return;
+    }
+
+    // ========== 新增：汇率监控规则特有逻辑 ==========
+    // 检查是否为汇率规则（有 fieldMappings 配置）
+    if (rule.fieldMappings) {
+      // 1. 获取联机交易码（从表快照的 businessKeyName 字段）
+
+      const businessKeyName = ContentCapture.captureTable(this.config.infoTable)[this.config.businessKeyName];
+      if (!businessKeyName) {
+        console.warn('[ElementMonitor] 未获取到联机交易码，使用默认字段映射');
+      }
+
+      // 2. 应用字段映射（按交易码动态选择字段名）
+      const mappedData = ContentCapture.applyFieldMappings(capturedData, rule.fieldMappings, businessKeyName);
+
+      // 3. 判断转入手工汇率是否为空（入口条件）
+      const manualRateField = rule.fieldMappings[businessKeyName]?.manualRate ||
+                             rule.fieldMappings['default']?.manualRate;
+      const manualRate = mappedData[manualRateField];
+      if (!manualRate || manualRate === '' || manualRate === '-') {
+        console.log('[ElementMonitor] 转入手工汇率为空，不展示汇率监控');
+        return; // 不展示面板
+      }
+
+      // 4. 增强汇率数据（解析币种、判断场景、计算最终汇率）
+      const enrichedData = ContentCapture.enrichForexData(mappedData, rule, businessKeyName);
+
+      // 5. 直接展示增强后的数据（不发送后端请求，不需要 loading）
+      this.resultPanel.show();
+      this.resultPanel.updateRuleResult(rule.id, {
+        rule: rule,
+        capturedData: enrichedData,
+        status: 'success',
+        data: enrichedData,
+        error: null,
+      });
+      return; // 汇率规则直接返回，不执行后续后端请求流程
+    }
+    // ========== 汇率逻辑结束 ==========
+
     // 2. 构建请求体（直接使用 payloadTemplate 构建，不包裹元数据）
     // 支持两种 payloadTemplate 位置：rule.payloadTemplate（新）或 rule.endpoint.payloadTemplate（旧兼容）
     const payloadTemplate = rule.payloadTemplate || rule.endpoint?.payloadTemplate;
@@ -1418,7 +1636,7 @@ class ElementMonitor {
       data: null,
       error: null,
     });
-    
+
     // 5. 发送请求到 background
     chrome.runtime.sendMessage({
       type: 'callWatchEndpoint',
@@ -1430,26 +1648,15 @@ class ElementMonitor {
 
   // ========== 新增：条件从满足变为不满足时的处理 ==========
   onConditionLeft(rule) {
-    console.log('[ElementMonitor] 条件不再满足，清理数据并隐藏面板:', rule.id, rule.name);
+    console.log('[ElementMonitor] 条件不再满足，隐藏面板:', rule.id, rule.name);
 
-    //清理ruleResult中已离开的规则数据，避免残留显示
-    this.resultPanel.ruleResults.delete(rule.id)
-    //如果没有别的其他活跃规则，隐藏面板
-    if(this.resultPanel.ruleResults.size === 0) {
-      // 隐藏面板
-      this.resultPanel.hide();
-    }else{
-      //重新渲染，移除已离开规则的卡片
-      this.resultPanel.render();
-    }
-
-
+    // 隐藏面板
+    this.resultPanel.hide();
   }
 
   // ========== 新增：处理后端接口返回 ==========
   handleWatchEndpointResponse(request) {
-    console.log("收到后端响应")
-    const { ruleId, success, data, error } = request;
+    const { ruleId, success, data, error, errorType } = request;
 
     // 找到对应的规则
     const rule = this.config.watchRules.find(r => r.id === ruleId);
@@ -1458,21 +1665,25 @@ class ElementMonitor {
       return;
     }
 
-    if (success && data) {
-      this.resultPanel.updateRuleResult(ruleId, {
-        rule: rule,
-        status: 'success',
-        data: data,
-        error: null,
-      });
+    // 面板已隐藏（条件已离开）时静默更新数据、不重新弹出，下次触发直接覆盖
+    let status;
+    if (success) {
+      // data 是否有实际内容（空对象/空数组视为查无结果）
+      const hasData = data && (
+        (Array.isArray(data) && data.length > 0) ||
+        (!Array.isArray(data) && typeof data === 'object' && Object.keys(data).length > 0)
+      );
+      status = hasData ? 'success' : 'empty';
     } else {
-      this.resultPanel.updateRuleResult(ruleId, {
-        rule: rule,
-        status: 'error',
-        data: null,
-        error: error || '未知错误',
-      });
+      status = 'error-' + (errorType || 'backend');
     }
+
+    this.resultPanel.updateRuleResult(ruleId, {
+      rule: rule,
+      status: status,
+      data: data || null,
+      error: error || null,
+    });
   }
 
   // ========== 新增：处理面板重试 ==========
@@ -1926,8 +2137,8 @@ class ElementMonitor {
   refreshBusinessTitle(scopeElement) {
     const cfg = this.config.infoTable;
     const targetName = this.config.businessKeyName;
-    if (scopeElement && cfg && cfg.selector && targetName) {
-      const tableEl = scopeElement.querySelector(cfg.selector);
+    if (scopeElement && cfg && cfg.scopeSelector && targetName) {
+      const tableEl = scopeElement.querySelector(cfg.scopeSelector);
       if (tableEl) {
         const rows = tableEl.querySelectorAll(cfg.rowSelector);
         for (const row of rows) {

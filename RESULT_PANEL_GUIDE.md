@@ -195,6 +195,8 @@ conditions: {
 | `elementVisible` | 元素可见（非 display:none） | `{ type: 'elementVisible', selector: '.modal' }` |
 | `attrEquals` | 元素属性等于指定值 | `{ type: 'attrEquals', selector: 'input', attr: 'name', value: 'username' }` |
 | `attrContains` | 元素属性包含指定值 | `{ type: 'attrContains', selector: 'img', attr: 'src', value: 'avatar' }` |
+| `textCheckMatched` | 文字检测（textCheckConfig）**当前**有匹配 | `{ type: 'textCheckMatched' }` 或 `{ type: 'textCheckMatched', value: '春天' }` |
+| `textCheckTriggered` | 文字检测**曾经**匹配过（一次性门槛，匹配过即永久放行） | `{ type: 'textCheckTriggered' }` 或 `{ type: 'textCheckTriggered', value: '春天' }` |
 
 #### 条件配置字段
 
@@ -202,9 +204,43 @@ conditions: {
 |------|------|
 | `type` | 条件类型，见上方表格 |
 | `selector` | CSS 选择器 |
-| `value` | 期望匹配的文本值（textContains / textEquals / attrEquals 时需要） |
+| `value` | 期望匹配的文本值（textContains / textEquals / attrEquals 时需要；textCheckMatched / textCheckTriggered 时可选，用于限定具体文本） |
 | `pattern` | 正则表达式（textMatches 时需要） |
 | `attr` | 属性名（attrEquals / attrContains 时需要） |
+
+#### 跨功能点联动：以文字检测结果为触发前提
+
+`textCheckMatched` / `textCheckTriggered` 不读 DOM，而是读取 `textCheckConfig`（文字检测灯泡）的匹配结果，实现"规则 B 在文字检测触发的前提下才触发"：
+
+```javascript
+// textCheckConfig 检测到页面上存在"春天"字样
+textCheckConfig: [
+  { selector: '.opr-toplist1-table_544Ty', texts: ['春天'] },
+],
+
+// watchRules 中的规则：文字检测匹配期间才允许触发
+{
+  id: 'rule-B',
+  conditions: {
+    logic: 'AND',
+    items: [
+      { type: 'textContains', selector: '#order-panel .title', value: '订单' }, // 自身 DOM 条件
+      { type: 'textCheckMatched' },        // 前提：文字检测当前有匹配（持续依赖，文字消失则本规则失效）
+      // { type: 'textCheckTriggered', value: '春天' },  // 替代写法：'春天'曾匹配过即永久放行（一次性门槛）
+    ],
+  },
+  // ...
+}
+```
+
+两种语义的区别：
+
+| 条件类型 | 语义 | 文字消失后 |
+|----------|------|-----------|
+| `textCheckMatched` | 文字检测**当前**处于匹配状态 | 前提失效，规则随之失满足（触发 onConditionLeft） |
+| `textCheckTriggered` | 文字检测**历史上**匹配过至少一次 | 前提仍然成立（一次性门槛，直到监控重启） |
+
+说明：文字检测轮询间隔（monitorInterval，默认 100ms）快于规则引擎（500ms），条件读取到的匹配状态足够新；监控停止/重启时历史匹配记录会一并重置。
 
 ### 3. 表格解析 (table) —— 主要数据来源
 

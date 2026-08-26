@@ -99,18 +99,37 @@ async function handleRealWatchRequest(endpoint, payload) {
 
     clearTimeout(timeoutId);
 
+    // HTTP 层异常：非 2xx 状态码
     if (!response.ok) {
-      throw new Error(`HTTP ${response.status}: ${response.statusText}`);
+      return {
+        success: false,
+        ruleId: payload.ruleId,
+        errorType: 'http',
+        error: `服务异常（HTTP ${response.status}）`,
+      };
     }
 
-    const data = await response.json();
+    // 响应体非合法 JSON 归为后端异常
+    let data;
+    try {
+      data = await response.json();
+    } catch (e) {
+      return {
+        success: false,
+        ruleId: payload.ruleId,
+        errorType: 'backend',
+        error: '后端返回了无法解析的内容',
+      };
+    }
     console.log('[Background] 后端响应:', data);
     // 标准化返回格式
+    const ok = data.success === true;
     return {
-      success: data.success === true,
+      success: ok,
       data: data.data,
       error: data.message,
       message: data.message,
+      errorType: ok ? undefined : 'backend',
     };
 
   } catch (error) {
@@ -120,13 +139,15 @@ async function handleRealWatchRequest(endpoint, payload) {
       return {
         success: false,
         ruleId: payload.ruleId,
-        error: '请求超时，请检查网络连接',
+        errorType: 'timeout',
+        error: '请求超时，请检查网络',
       };
     }
 
     return {
       success: false,
       ruleId: payload.ruleId,
+      errorType: 'backend',
       error: error.message || '网络请求失败',
     };
   }
@@ -140,7 +161,6 @@ chrome.runtime.onInstalled.addListener(() => {
  * 消息监听器 - 处理来自 content script 和 popup 的消息
  */
 chrome.runtime.onMessage.addListener((request, sender, sendResponse) => {
-
   if (request.type === 'forwardResponse') {
     forwardResponseToBackend(request.responseData, sendResponse);
     return true;
@@ -178,41 +198,37 @@ chrome.runtime.onMessage.addListener((request, sender, sendResponse) => {
   // ========== 新增：处理监控规则的后端接口调用 ==========
   if (request.type === 'callWatchEndpoint') {
     const { endpoint, payload, ruleId } = request;
+    // 直接使用来源 tab 的 ID，避免 tabs.query 因 tab 切换而找错目标
+    const tabId = sender.tab?.id;
+
+    if (!tabId) {
+      console.warn('[Background] callWatchEndpoint: 无法获取来源 tabId，消息无法回传');
+      sendResponse({ success: false });
+      return true;
+    }
 
     // 根据模式选择处理方式
     if (WATCH_MOCK_MODE) {
       handleMockRequest(ruleId, payload).then((response) => {
-        // 转发响应到 content script
-        console.log(ruleId)
-        console.log("tabs:",tabs)
-        chrome.tabs.query({ active: true, currentWindow: true }, (tabs) => {
-          if (tabs[0]) {
-            chrome.tabs.sendMessage(tabs[0].id, {
-              type: 'watchEndpointResponse',
-              ruleId: ruleId,
-              success: response.success,
-              data: response.result,
-              error: response.error,
-            });
-          }
+        chrome.tabs.sendMessage(tabId, {
+          type: 'watchEndpointResponse',
+          ruleId: ruleId,
+          success: response.success,
+          data: response.result,
+          error: response.error,
         });
         sendResponse({ success: true });
       });
     } else {
       handleRealWatchRequest(endpoint, payload).then((response) => {
-        // 转发响应到 content script
-        chrome.tabs.query({ active: true, currentWindow: true }, (tabs) => {
-          if (tabs[0]) {
-            chrome.tabs.sendMessage(tabs[0].id, {
-              type: 'watchEndpointResponse',
-              ruleId: ruleId,
-              success: response.success,
-              data: response.data,
-              error: response.error || response.message,
-            });
-          }
+        chrome.tabs.sendMessage(tabId, {
+          type: 'watchEndpointResponse',
+          ruleId: ruleId,
+          success: response.success,
+          data: response.data,
+          error: response.error || response.message,
+          errorType: response.errorType,
         });
-        console.log("backend transfer")
         sendResponse({ success: true });
       });
     }

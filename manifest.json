@@ -1,6 +1,6 @@
 {
   "manifest_version": 3,
-  "name": "浏览器元素监控器",
+  "name": "手工汇率测试版",
   "version": "2.6.0813",
   "description": "监控特定classname元素和按钮状态，实现精确计时功能",
   "permissions": [

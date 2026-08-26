@@ -35,6 +35,19 @@ class PopupController {
     this.checkWidgetVisibility();
     this.startStatusUpdate();
     this.loadTimerFormat();
+    this.listenStorageChanges();
+  }
+
+  // 监听 storage 变化，实时更新 UI
+  listenStorageChanges() {
+    chrome.storage.onChanged.addListener((changes, areaName) => {
+      if (areaName === 'local' && changes.enableStats) {
+        this.loadEnableStats();
+        if (changes.enableStats.newValue === true) {
+          this.loadTodayStats(); // 重新启用时加载数据
+        }
+      }
+    });
   }
 
   loadCurrentUrl() {

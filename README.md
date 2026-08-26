@@ -38,6 +38,11 @@
 - ✅ 配套测试页面（`test-page.html`）多规则验证
 
 > 详细配置与接口规范见 [RESULT_PANEL_GUIDE.md](./RESULT_PANEL_GUIDE.md)
+>
+> 机制设计文档见 [docs/](./docs/) 目录：
+> - [整体架构设计](./docs/ARCHITECTURE.md)
+> - [数据抓取机制](./docs/DATA_CAPTURE.md)
+> - [配置参考手册](./docs/CONFIGURATION_REFERENCE.md)
 
 ## 安装使用
 

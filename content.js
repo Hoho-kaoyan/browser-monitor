@@ -800,11 +800,14 @@ class ConditionWatcher {
     const { type, selector, value, pattern, attr } = condition;
 
     const element = document.querySelector(selector);
-    if (!element) return false;
+    if (!element && type !== 'tableFieldNotEmpty') return false;
 
     switch (type) {
       case 'textContains':
         return element.textContent.includes(value);
+
+      case 'textNotContains':
+        return !element.textContent.includes(value);
 
       case 'textEquals':
         return element.textContent.trim() === value;
@@ -834,6 +837,21 @@ class ConditionWatcher {
       case 'attrContains':
         const attrValue = element.getAttribute(attr) || '';
         return attrValue.includes(value);
+
+      case 'tableFieldNotEmpty': {
+        // 检查指定表格中特定字段的值是否不为空
+        const root = document.querySelector(tableSelector);
+        if (!root) return false;
+        const rows = root.querySelectorAll('.bfe-form-item');
+        for (const row of rows) {
+          const label = row.querySelector('.bfe-form-item__label');
+          const value = row.querySelector('.bfe-form-item__content .show-tool-tip .bfe-input__inner');
+          if (label && label.textContent.replace(/[:：]/g, '').trim() === fieldName) {
+            return !!(value && value.textContent.trim());
+          }
+        }
+        return false;
+      }
 
       default:
         console.warn('[ConditionWatcher] 未知的条件类型:', type);
@@ -1675,7 +1693,11 @@ class ElementMonitor {
       );
       status = hasData ? 'success' : 'empty';
     } else {
-      status = 'error-' + (errorType || 'backend');
+      // 后端返回失败，区分两类：
+      //  -含“未找到匹配记录”（查无结果，假故障）+empty
+      //  -其余后端返回失败（真故障）+ error-backen
+      const isNotFound = error && String(error).includes('未找到匹配记录');
+      status = isNotFound ? 'empty':'error-'+(errorType||'backend')
     }
 
     this.resultPanel.updateRuleResult(ruleId, {

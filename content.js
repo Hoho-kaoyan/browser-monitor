@@ -665,10 +665,10 @@ class ResultPanel {
       icon = '🔴';
     }
     // ====== 关键词判断 ======
-    else if (lowerValue.includes('通过') || lowerValue.includes('成功') || lowerValue.includes('合格') || lowerValue.includes('低')) {
+    else if (lowerValue.includes('通过') || lowerValue.includes('成功') || lowerValue.includes('合格') || lowerValue.includes('低') ||lowerValue.includes('不自动转存') ) {
       colorClass = 'badge-success';
       icon = '🟢';
-    } else if (lowerValue.includes('失败') || lowerValue.includes('错误') || lowerValue.includes('拒绝') || lowerValue.includes('高风险')) {
+    } else if (lowerValue.includes('失败') || lowerValue.includes('错误') || lowerValue.includes('拒绝') || lowerValue.includes('高风险') ||lowerValue.includes('自动转存')) {
       colorClass = 'badge-danger';
       icon = '🔴';
     } else if (lowerValue.includes('警告') || lowerValue.includes('注意') || lowerValue.includes('中风险')) {
@@ -797,11 +797,11 @@ class ConditionWatcher {
    * 评估单条条件
    */
   evaluateCondition(condition) {
-    const { type, selector, value, pattern, attr } = condition;
+    const { type, selector, value, pattern, attr, tableSelector,fieldName } = condition;
 
     const element = document.querySelector(selector);
     if (!element && type !== 'tableFieldNotEmpty') return false;
-
+    
     switch (type) {
       case 'textContains':
         return element.textContent.includes(value);
@@ -883,6 +883,12 @@ class ContentCapture {
   /**
    * 按 table 配置解析表格，返回 { name: desc }（中文 name 作为 key）
    * 逻辑与 ElementMonitor.parseTable 对齐，独立成静态方法以服务多 rule 场景。
+   *
+   * 同名 key 自增命名 + 无 label 币别自动识别：
+   *   - 有 label 的行：同名 name 自动追加 1/2/3 后缀（产品类型1、产品类型2、金额1、金额2）
+   *   - 无 label 的行：识别 desc 是否匹配币别格式 `^\d+-(\w+)-`（如 "0xx-JPY-日元"），
+   *     命中则命名为 "币别1"、"币别2" ...
+   *   - 既无 label 也非币别的行：跳过
    */
   static captureTable(tableCfg) {
     const result = {};
@@ -893,6 +899,9 @@ class ContentCapture {
     if (!root) return result;
 
     const rows = root.querySelectorAll(tableCfg.rowSelector);
+    const nameCounters = {};        // 追踪同名出现次数: { '产品类型': 2, '金额': 2 }
+    const currencyCounter = { n: 0 }; // 追踪币别自增
+
     rows.forEach(row => {
       const nameEl = row.querySelector(tableCfg.nameSelector);
       const descEl = row.querySelector(tableCfg.descSelector);
@@ -902,8 +911,23 @@ class ContentCapture {
       const desc = descEl && descEl.textContent
         ? descEl.textContent.replace(/\s+/g, ' ').trim()
         : '';
-      // 重复 name 时后者覆盖前者（与 parseTable 行为一致）
-      if (name) result[name] = desc;
+
+      let key;
+      if (name) {
+        // 有 label：同名自增命名（产品类型1、产品类型2、金额1、金额2）
+        nameCounters[name] = (nameCounters[name] || 0) + 1;
+        key = `${name}${nameCounters[name]}`;
+      } else {
+        // 无 label：识别 `^\d+-(\w+)-` 格式的币别（"0xx-JPY-日元" → "币别1"）
+        const match = desc.match(/^\d+-(\w+)-/);
+        if (match) {
+          currencyCounter.n += 1;
+          key = `币别${currencyCounter.n}`;
+        } else {
+          return; // 既无 label 也非币别，跳过
+        }
+      }
+      result[key] = desc;
     });
 
     return result;
@@ -937,15 +961,36 @@ class ContentCapture {
 
     // 如果 rule 配置了 matchKeysMap，将 capturedData 的 key 映射到目标列名
     // 例: {transCode: "交易码", branchCode: "机构号"}
+    // 支持 fieldSelectors.pick：srcKey 可以写 baseKey（如"产品类型"），按 pick 配置
+    // 在 capturedData 中找所有匹配 baseKey 的自增 key（产品类型1、产品类型2...），
+    // 按 pick 取第 N 个或最后一个；默认 pick=1（向后兼容）。
     if (rule && rule.matchKeysMap) {
       const mappedMatchValues = {};
       for (const [srcKey, mapping] of Object.entries(rule.matchKeysMap)) {
-        if (capturedData[srcKey] !== undefined) {
-          let val = capturedData[srcKey];
+        // 解析 baseKey（去掉末尾数字）：'产品类型1' → '产品类型'；'产品类型' → '产品类型'
+        const baseKey = srcKey.replace(/\d+$/, '');
+        // 收集 capturedData 中所有匹配 baseKey 的 keys，按末尾数字升序排序
+        const matchedKeys = Object.keys(capturedData)
+          .filter(k => k === baseKey || k.startsWith(baseKey))
+          .sort((a, b) => {
+            const na = parseInt(a.match(/(\d+)$/)?.[1] || '0', 10);
+            const nb = parseInt(b.match(/(\d+)$/)?.[1] || '0', 10);
+            return na - nb;
+          });
+
+        if (matchedKeys.length === 0) continue;
+
+        // 按 fieldSelectors.pick 取值（默认 1）
+        const pickConfig = rule.fieldSelectors?.[baseKey];
+        const pick = pickConfig?.pick ?? 1;
+        const idx = pick === 'last' ? matchedKeys.length - 1 : Math.max(0, pick - 1);
+        let val = capturedData[matchedKeys[idx]];
+
+        if (val !== undefined && val !== null) {
           const isObj = typeof mapping === 'object';
           const targetKey = isObj ? mapping.target : mapping;
           if (isObj && mapping.truncate) {
-            val = val.substring(0, mapping.truncate);
+            val = String(val).substring(0, mapping.truncate);
           }
           mappedMatchValues[targetKey] = val;
         }
@@ -994,6 +1039,14 @@ class ContentCapture {
 
   /**
    * 从原始抓取数据中提取并增强汇率相关字段
+   *
+   * 关键语义：
+   *   - 不再依赖 label 锚点（生产上交易画面没有 label），按 fieldMappings 直接从 capturedData 取值
+   *   - fieldMappings 的 value 现在是 captureTable 输出的自增 key（'币别1'、'币别2'、'金额1'、'金额2' 等）
+   *   - 场景判断：币别1 是 CNY → 购汇；币别2 是 CNY → 结汇
+   *   - 计算公式不变：特殊币种 finalRate = baseRate + bp / 10000；普通币种 = baseRate + bp / 100
+   *   - BP × 100 展示：特殊币种时面板 BP 字段显示原值 × 100（仅展示口径，不影响计算）
+   *
    * @param {Object} capturedData - 抓取的表格数据（name → value）
    * @param {Object} rule - 规则配置
    * @param {string} businessKeyName - 联机交易码
@@ -1002,53 +1055,19 @@ class ContentCapture {
   static enrichForexData(capturedData, rule, businessKeyName) {
     if (!capturedData || typeof capturedData !== 'object') return capturedData;
 
-    // 1. 解析无 label 币种行（格式：0xx-JPY-日元），建立行号映射
-    const currencyMap = {};
-    const entries = Object.entries(capturedData);
-
-    entries.forEach(([name, value], index) => {
-      const match = value && String(value).match(/^\d+-(\w+)-/);
-      if (match) {
-        const code = match[1];
-        currencyMap[`row_${index}`] = { code, raw: value, index };
-      }
-    });
-
-    // 2. 找到"转出币种"和"转入币种"的行号
     const fieldMapping = rule.fieldMappings[businessKeyName] || rule.fieldMappings['default'] || {};
-    const outCurrencyField = fieldMapping['outCurrency'];
-    const inCurrencyField = fieldMapping['inCurrency'];
 
-    let outRowIndex = -1, inRowIndex = -1;
-    entries.forEach(([name], index) => {
-      if (name === outCurrencyField) outRowIndex = index;
-      if (name === inCurrencyField) inRowIndex = index;
-    });
+    // 直接从 capturedData 取'币别1'、'币别2' 等（fieldMappings.outCurrency 指向的 key）
+    const outCurrencyKey = fieldMapping['outCurrency'];   // 例如 '币别1'
+    const inCurrencyKey = fieldMapping['inCurrency'];     // 例如 '币别2'
 
-    // 3. 按位置归属：离谁近归谁（无 label 币种行归属到最近的币种字段）
-    let outCurrencyCode = null, inCurrencyCode = null;
-    Object.entries(currencyMap).forEach(([key, { code, index }]) => {
-      const distToOut = Math.abs(index - outRowIndex);
-      const distToIn = Math.abs(index - inRowIndex);
+    // 解析币种代码：'0xx-JPY-日元' → 'JPY'
+    const outRaw = (outCurrencyKey && capturedData[outCurrencyKey]) || '';
+    const inRaw = (inCurrencyKey && capturedData[inCurrencyKey]) || '';
+    const outCurrencyCode = (outRaw.match(/^\d+-(\w+)-/) || [])[1] || null;
+    const inCurrencyCode = (inRaw.match(/^\d+-(\w+)-/) || [])[1] || null;
 
-      if (distToOut < distToIn) {
-        outCurrencyCode = code;
-      } else {
-        inCurrencyCode = code;
-      }
-    });
-
-    // 4. 读取有 label 行的币种值（兜底：无 label 行解析失败时）
-    if (!outCurrencyCode && capturedData[outCurrencyField]) {
-      const match = String(capturedData[outCurrencyField]).match(/^(\w+)-/);
-      if (match) outCurrencyCode = match[1];
-    }
-    if (!inCurrencyCode && capturedData[inCurrencyField]) {
-      const match = String(capturedData[inCurrencyField]).match(/^(\w+)-/);
-      if (match) inCurrencyCode = match[1];
-    }
-
-    // 5. 场景判断（转出 CNY → 购汇；转入 CNY → 结汇）
+    // 场景判断：币别1 是 CNY → 购汇；币别2 是 CNY → 结汇
     const cnyCode = rule.cnyCode || 'CNY';
     let scenario = '';
     if (outCurrencyCode === cnyCode && inCurrencyCode !== cnyCode) {
@@ -1059,11 +1078,15 @@ class ContentCapture {
       scenario = ''; // 兜底：都是 CNY 或都不是 CNY，无法判断
     }
 
-    // 6. 提取数值
+    // 取金额（amount 字段也是 captureTable 输出 key，如 '金额1'、'金额2'）
+    const outAmount = (fieldMapping['outAmount'] && capturedData[fieldMapping['outAmount']]) || null;
+    const inAmount = (fieldMapping['inAmount'] && capturedData[fieldMapping['inAmount']]) || null;
+
+    // 取基准汇率和 BP（这两个一般是有 label 的固定字段）
     const baseRate = parseFloat(capturedData[fieldMapping['baseRate']]) || 0;
     const bp = parseFloat(capturedData[fieldMapping['bp']]) || 0;
 
-    // 7. 计算最终汇率
+    // 计算最终汇率（公式不变）
     let finalRate = null;
     const isSpecial = rule.specialCurrencies?.includes(outCurrencyCode) ||
                       rule.specialCurrencies?.includes(inCurrencyCode);
@@ -1077,16 +1100,43 @@ class ContentCapture {
       }
     }
 
+    // BP × 100 展示（特殊币种）：仅展示口径，不影响 finalRate 计算
+    const displayedBp = isSpecial ? bp * 100 : bp;
+
     return {
       ...capturedData,
       scenario,
-      outCurrency: outCurrencyCode || capturedData[outCurrencyField],
-      outAmount: capturedData[fieldMapping['outAmount']],
-      inCurrency: inCurrencyCode || capturedData[inCurrencyField],
-      inAmount: capturedData[fieldMapping['inAmount']],
+      outCurrency: outCurrencyCode,
+      outAmount,
+      inCurrency: inCurrencyCode,
+      inAmount,
       baseRate: baseRate || null,
-      bp: bp || 0,
-      finalRate: finalRate,
+      bp: displayedBp,
+      finalRate,
+    };
+  }
+
+  /**
+   * 前端专用规则（frontendOnly）的增强示例：基于抓取字段做判断并产出"类型化值"。
+   * 返回值中每个字段值可以是：
+   *   - 普通值（字符串/数字）：按 resultFields 配置的 format 渲染（与后端字段行为一致）
+   *   - 类型化值 { text, format?, color? }：format 复用 badge/number/warning/progress/link/text，
+   *     值自带的 format 优先于配置；color 仅对 badge 生效（缺省走自动配色）
+   * 注意：本函数产出的字段只进结果区，不会混入"抓取详情"折叠区（详情区仅显示页面真实抓取字段）。
+   */
+  static enrichRenewal(capturedData, rule) {
+    const renewalType = capturedData['定期续存类型'] || capturedData['自动转存'] || '';
+    let hint = ''
+    if (renewalType.includes('不续存') || renewalType.includes('否')){
+      hint = '不自动转存'
+    }else{
+      hint = '自动转存'
+    }
+    console.log(hint)
+    return {
+      ...capturedData,
+      续存提示: renewalType===''? '无法识别，请注意判断' : (renewalType.includes('不续存')||renewalType.includes('否'))
+        ? '不自动转存':'自动转存',
     };
   }
 }
@@ -1150,82 +1200,82 @@ class ElementMonitor {
       // 监控规则配置（触发条件 + 抓取 + 后端调用 + 结果展示）
       watchRules: [
         // 示例规则 - 单位定期存款核验（对接 approval-helper rules_18）
-        {
-          id: 'deposit-check',
-          name: '单位定期存款提示',
-          // 触发条件
-          conditions: {
-            logic: 'AND',
-            items: [
-              {
-                type: 'textContains',
-                selector: '#deposit-panel .title',
-                value: '存款',
-              },
-              {
-                type: 'textNotEmpty',
-                selector: '#deposit-panel .info-value',
-              },
-            ],
-          },
-          // 抓取页面表格（name→value），无需逐字段配置 selector/label
-          table: {
-            scopeSelector: '#deposit-panel',
-            rowSelector: '.info-row',
-            nameSelector: '.info-label',
-            descSelector: '.info-value',
-          },
-          // 可选：captureSelectors 抓表格外的零散字段
-          captureSelectors: [],
-          // 可选：抓取后只展示这些字段（不配置则显示全部抓取字段）
-          captureDisplayFields: [
-            '产品大类',
-            '产品子类',
-          ],
-          // 抓取值到 Excel 列名的映射（capturedData 中文 name → matchValues 中文 key）
-          // value 支持两种写法：
-          //   1. 字符串（向后兼容）：直接作为 matchValues 的目标 key
-          //        '产品大类': '产品大类'
-          //   2. 对象：target 指定目标 key，truncate 表示发送前截断前 N 个字符
-          //        '产品大类': { target: '产品大类', truncate: 4 }
-          // truncate 用途：capturedData 抓到的字段常带冗余后缀（如"0101 个人定期存款"），
-          //   而后端 approval-helper 的 /api/panel/query 接口使用 LIKE 匹配（见
-          //   backend/app_code/lookup_service.py 的 use_like=True 路径），需要截取
-          //   前缀编码才能命中 rules_18 sheet（"18单位定期存款整合表"）的 4 位产品码。
-          matchKeysMap: {
-            '产品大类': { target: '产品大类', truncate: 4 },
-            '产品子类': { target: '产品子类', truncate: 4 },
-          },
-          // 调用 approval-helper 接口
-          endpoint: {
-            url: 'http://localhost:5002/api/panel/query',
-            method: 'POST',
-            timeout: 8000,
-            // 传给后端的字段配置
-            payloadTemplate: {
-              fields: [
-                {
-                  key: '存款产品信息',
-                  tableName: 'rules_18',
-                  autoColumns: true,
-                }
-              ]
-            },
-          },
-          // 展示后端返回的哪些字段
-          resultFields: [
-            { key: '核心系统产品名称', label: '核心系统产品名称', format: 'text' },
-            { key: '产品基准利率（%）', label: '产品基准利率（%）', format: 'text' },
-            { key: '利率类型', label: '利率类型', format: 'text' },
-            { key: '一级分行审批上限', label: '一级分行审批上限', format: 'text' },
-            { key: '对应审批表述（BP）', label: '对应审批表述（BP）', format: 'text' },
-            { key: '是否可议价', label: '是否可议价', format: 'badge' },
-          ],
-        },
+        // {
+        //   id: 'deposit-check',
+        //   name: '单位定期存款提示',
+        //   // 触发条件
+        //   conditions: {
+        //     logic: 'AND',
+        //     items: [
+        //       {
+        //         type: 'textContains',
+        //         selector: '#deposit-panel .title',
+        //         value: '存款',
+        //       },
+        //       {
+        //         type: 'textNotEmpty',
+        //         selector: '#deposit-panel .info-value',
+        //       },
+        //     ],
+        //   },
+        //   // 抓取页面表格（name→value），无需逐字段配置 selector/label
+        //   table: {
+        //     scopeSelector: '#deposit-panel',
+        //     rowSelector: '.info-row',
+        //     nameSelector: '.info-label',
+        //     descSelector: '.info-value',
+        //   },
+        //   // 可选：captureSelectors 抓表格外的零散字段
+        //   captureSelectors: [],
+        //   // 可选：抓取后只展示这些字段（不配置则显示全部抓取字段）
+        //   captureDisplayFields: [
+        //     '产品大类',
+        //     '产品子类',
+        //   ],
+        //   // 抓取值到 Excel 列名的映射（capturedData 中文 name → matchValues 中文 key）
+        //   // value 支持两种写法：
+        //   //   1. 字符串（向后兼容）：直接作为 matchValues 的目标 key
+        //   //        '产品大类': '产品大类'
+        //   //   2. 对象：target 指定目标 key，truncate 表示发送前截断前 N 个字符
+        //   //        '产品大类': { target: '产品大类', truncate: 4 }
+        //   // truncate 用途：capturedData 抓到的字段常带冗余后缀（如"0101 个人定期存款"），
+        //   //   而后端 approval-helper 的 /api/panel/query 接口使用 LIKE 匹配（见
+        //   //   backend/app_code/lookup_service.py 的 use_like=True 路径），需要截取
+        //   //   前缀编码才能命中 rules_18 sheet（"18单位定期存款整合表"）的 4 位产品码。
+        //   matchKeysMap: {
+        //     '产品大类': { target: '产品大类', truncate: 4 },
+        //     '产品子类': { target: '产品子类', truncate: 4 },
+        //   },
+        //   // 调用 approval-helper 接口
+        //   endpoint: {
+        //     url: 'http://localhost:5002/api/panel/query',
+        //     method: 'POST',
+        //     timeout: 8000,
+        //     // 传给后端的字段配置
+        //     payloadTemplate: {
+        //       fields: [
+        //         {
+        //           key: '存款产品信息',
+        //           tableName: 'rules_18',
+        //           autoColumns: true,
+        //         }
+        //       ]
+        //     },
+        //   },
+        //   // 展示后端返回的哪些字段
+        //   resultFields: [
+        //     { key: '核心系统产品名称', label: '核心系统产品名称', format: 'text' },
+        //     { key: '产品基准利率（%）', label: '产品基准利率（%）', format: 'text' },
+        //     { key: '利率类型', label: '利率类型', format: 'text' },
+        //     { key: '一级分行审批上限', label: '一级分行审批上限', format: 'text' },
+        //     { key: '对应审批表述（BP）', label: '对应审批表述（BP）', format: 'text' },
+        //     { key: '是否可议价', label: '是否可议价', format: 'badge' },
+        //   ],
+        // },
         // 示例规则 4 - 真实页面（box_review_form 结构，所有tab）
         {
           id: 'rule-4',
-          name: '单位定期存款提示',
+          name: '单位定期存款提示-1',
           // 根据你真实页面的结构调整 conditions
           conditions: {
             logic: 'AND',
@@ -1238,7 +1288,7 @@ class ElementMonitor {
                 type: 'textContains',
                 selector: '.approvalTable .bfe-table__body', //找approval
                 value: '修改议价利率'  // 包含“修改议价利率字样”
-              },
+              }              
             ],
           },
           // 真实页面的表格结构（所有tab）
@@ -1256,6 +1306,15 @@ class ElementMonitor {
           matchKeysMap: {
             '产品类型': { target: '产品大类', truncate: 4 },
             '产品子类': { target: '产品子类', truncate: 4 },
+            '子账户产品类型': { target: '产品大类', truncate: 4 }, //只有7072、7074才叫这个名字
+            '子账户产品子类': { target: '产品子类', truncate: 4 },
+          },
+          // 同名自增后取哪个：1=第 1 个、2=第 2 个、'last'=最后一个；默认 1
+          fieldSelectors: {
+            '产品类型': { pick: 1 },
+            '产品子类': { pick: 1 },
+            '子账户产品类型': { pick: 1 },
+            '子账户产品子类': { pick: 1 },
           },
           endpoint: {
             url: 'http://localhost:5002/api/panel/query',
@@ -1287,7 +1346,7 @@ class ElementMonitor {
         // 规则 5 - 利率提示 条件：核准点不触发“修改议价利率”、产品类型、产品子类不为空
         {
           id: 'rule-5',
-          name: '单位定期存款提示',
+          name: '单位定期存款提示-2',
           // 根据你真实页面的结构调整 conditions
           conditions: {
             logic: 'AND',
@@ -1295,7 +1354,7 @@ class ElementMonitor {
               // 没有"修改议价利率"字样
               {
                 type: 'textNotContains',
-                selector: '.approvalTable span',
+                selector: '.approvalTable .bfe-table__body-wrapper',
                 value: '修改议价利率',
               },
               // 产品类型字段不为空
@@ -1328,6 +1387,11 @@ class ElementMonitor {
             '产品类型': { target: '产品大类', truncate: 4 },
             '产品子类': { target: '产品子类', truncate: 4 },
           },
+          // 同名自增后取哪个：1=第 1 个、2=第 2 个、'last'=最后一个；默认 1
+          fieldSelectors: {
+            '产品类型': { pick: 1 },
+            '产品子类': { pick: 1 },
+          },
           endpoint: {
             url: 'http://localhost:5002/api/panel/query',
             method: 'POST',
@@ -1352,6 +1416,47 @@ class ElementMonitor {
             { key: '一级分行审批上限', label: '一级分行审批上限', format: 'text' },
             { key: '对应审批表述（BP）', label: '对应审批表述（BP）', format: 'text' },
             { key: '是否可议价', label: '是否可议价', format: 'badge' },
+          ],
+        },
+        // ========== 示例规则 - 定期续存提示（纯前端规则，不请求后端） ==========
+        // frontendOnly: true 时 onConditionMet 直接调用 transform 处理并展示，不发后端请求
+        {
+          id: 'renewal-check',
+          name: '自动续存提示',
+          // 触发条件
+          conditions: { // 触发修改议价利率核准点时判断
+            logic: 'AND',
+            items: [
+              {
+                type: 'elementExists',
+                selector: '.approvalTable .bfe-table__row',  // 核准点提示div存在
+              },
+              {
+                type: 'textContains',
+                selector: '.approvalTable .bfe-table__body', //找approval
+                value: '修改议价利率'  // 包含“修改议价利率字样”
+              },
+            ],
+          },
+          // 真实页面的表格结构（所有tab）
+          table: {
+            scopeSelector: '.box_review_form',
+            rowSelector: '.bfe-form-item',
+            nameSelector: '.bfe-form-item__label',
+            descSelector: '.bfe-form-item__content .show-tool-tip .bfe-input__inner',
+          },
+          // 抓取后只展示这些字段
+          captureDisplayFields: [
+            
+          ],
+          // 纯前端规则：不请求后端接口，仅基于抓取字段做判断
+          frontendOnly: true,
+          // 处理函数名（ContentCapture 静态方法）：返回"类型化值"（含 format/color），
+          // 由 renderField 解包渲染，与后端返回字段同语法；产物只进结果区不进抓取详情区
+          transform: 'enrichRenewal',
+          // 展示字段
+          resultFields: [
+            { key: '续存提示', label: '续存提示', format: 'badge' }
           ],
         },     
         // ========== 汇率监控规则（新增：按联机交易码动态映射字段 + 前端计算） ==========
@@ -1380,32 +1485,33 @@ class ElementMonitor {
             nameSelector: '.bfe-form-item__label',
             descSelector: '.bfe-form-item__content .show-tool-tip .bfe-input__inner',
           },
-          // 字段映射：按联机交易码（businessKeyName）动态选择字段名
+          // 字段映射：按联机交易码（businessKeyName）动态选择 captureTable 输出的 key
+          // （币别1/币别2/金额1/金额2 由 captureTable 同名自增 + 币别自动识别产出）
           fieldMappings: {
             '57013': {
-              manualRate: '转出手工汇率',      // 入口判断字段
-              outCurrency: '转出币种',
-              outAmount: '转出金额',
-              inCurrency: '转入币种',
-              inAmount: '转入金额',
+              manualRate: '转出手工汇率',      // 入口判断字段（captureTable 抓取后的 key）
+              outCurrency: '币别1',           // 第 1 个币别 = 转出
+              outAmount: '金额1',             // 第 1 个金额 = 转出
+              inCurrency: '币别2',            // 第 2 个币别 = 转入
+              inAmount: '金额2',              // 第 2 个金额 = 转入
               baseRate: '基准汇率',
               bp: '优惠BP',
             },
             '21076': {
               manualRate: '手工汇率',
-              outCurrency: '卖出币种',
-              outAmount: '卖出金额',
-              inCurrency: '买入币种',
-              inAmount: '买入金额',
+              outCurrency: '币别1',
+              outAmount: '金额1',
+              inCurrency: '币别2',
+              inAmount: '金额2',
               baseRate: '基准汇率',
               bp: 'BP',
-            },            
+            },
             '21077': {
               manualRate: '转出手工汇率',
-              outCurrency: '',
-              outAmount: '待核查金额',
-              inCurrency: '买入币种',
-              inAmount: '实际付款金额',
+              outCurrency: '',               // 21077 没有转出币种
+              outAmount: '',                 // 21077 没有转出金额
+              inCurrency: '币别1',           // 21077 只有转入币别
+              inAmount: '金额1',             // 21077 只有转入金额
               baseRate: '基准汇率',
               bp: 'BP',
             },
@@ -1413,10 +1519,10 @@ class ElementMonitor {
             // 默认兜底（交易码不匹配时使用）
             'default': {
               manualRate: '转入手工汇率',
-              outCurrency: '转出币种',
-              outAmount: '转出金额',
-              inCurrency: '转入币种',
-              inAmount: '转入金额',
+              outCurrency: '币别1',
+              outAmount: '金额1',
+              inCurrency: '币别2',
+              inAmount: '金额2',
               baseRate: '基准汇率',
               bp: '优惠BP',
             },
@@ -1437,6 +1543,7 @@ class ElementMonitor {
             { key: 'finalRate', label: '最终汇率', format: 'number' },
           ],
         },
+
       ],
 
       // 结果面板配置
@@ -1571,7 +1678,7 @@ class ElementMonitor {
   // ========== 新增：条件满足时的处理 ==========
   onConditionMet(rule) {
     console.log('[ElementMonitor] 条件满足，触发规则:', rule.id, rule.name);
-
+    console.log(ContentCapture.captureTable(rule.table))
     // 1. 抓取页面内容：表格解析为主 + captureSelectors 补充表格外字段
     const capturedData = {
       ...ContentCapture.captureTable(rule.table),
@@ -1591,6 +1698,31 @@ class ElementMonitor {
         error: null,
       });
       return;
+    }
+
+    // ========== 新增：前端专用规则（frontendOnly） ==========
+    // 不请求后端接口，仅基于抓取字段做判断/计算。可选 transform 指定处理函数
+    // （ContentCapture 静态方法，如 enrichRenewal），其产物为"类型化值"（含 format/color），
+    // 由 renderField 解包渲染，与后端返回字段同语法。产物只进结果区，不进抓取详情区。
+    if (rule.frontendOnly) {
+      let data = capturedData;
+      if (rule.transform) {
+        const fn = ContentCapture[rule.transform];
+        if (typeof fn === 'function') {
+          data = fn(capturedData, rule) || capturedData;
+        } else {
+          console.warn('[ElementMonitor] transform 函数未找到:', rule.transform);
+        }
+      }
+      this.resultPanel.show();
+      this.resultPanel.updateRuleResult(rule.id, {
+        rule: rule,
+        capturedData: capturedData,  // 抓取详情区只显示原始抓取字段（不含 transform 产物）
+        status: 'success',
+        data: data,
+        error: null,
+      });
+      return; // 前端规则直接返回，不执行后续后端请求流程
     }
 
     // ========== 新增：汇率监控规则特有逻辑 ==========
@@ -1666,10 +1798,18 @@ class ElementMonitor {
 
   // ========== 新增：条件从满足变为不满足时的处理 ==========
   onConditionLeft(rule) {
-    console.log('[ElementMonitor] 条件不再满足，隐藏面板:', rule.id, rule.name);
+    console.log('[ElementMonitor] 条件不再满足，清理数据并隐藏面板:', rule.id, rule.name);
 
-    // 隐藏面板
-    this.resultPanel.hide();
+    //清理ruleResult中已离开的规则数据，避免残留显示
+    this.resultPanel.ruleResults.delete(rule.id)
+    //如果没有别的其他活跃规则，隐藏面板
+    if(this.resultPanel.ruleResults.size === 0) {
+      // 隐藏面板
+      this.resultPanel.hide();
+    }else{
+      //重新渲染，移除已离开规则的卡片
+      this.resultPanel.render();
+    }
   }
 
   // ========== 新增：处理后端接口返回 ==========
